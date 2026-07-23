@@ -84,7 +84,27 @@ CI pattern — each build produces a newer image and pushes it — this matches
   warning is logged) rather than risk deleting the wrong one.
 
 If you'd rather key off a fixed moving tag (e.g. always keep `latest`), that's a
-small change to `clean.sh` in `templates/configmap.yaml` — open an issue/ask.
+small change to [`scripts/clean.sh`](scripts/clean.sh) — open an issue/ask.
+
+## Repo layout
+
+All the logic is one shell script; the chart is just packaging.
+
+```
+scripts/clean.sh            <- the program (edit + shellcheck HERE)
+templates/configmap.yaml    <- inlines scripts/clean.sh via {{ .Files.Get }}
+templates/cronjob.yaml      <- runs /bin/sh /scripts/clean.sh on a schedule
+templates/rbac.yaml         <- SA + Role/RoleBinding for the GC exec
+values.yaml                 <- configuration (targets the cluster by default)
+```
+
+`scripts/clean.sh` is the single source of truth. `helm package`/`template`
+inlines it into the ConfigMap automatically, so just edit and lint the file:
+
+```sh
+shellcheck -s sh scripts/clean.sh
+helm lint . && helm template cleaner . -n container-registry
+```
 
 ## ⚠️ Safety
 
