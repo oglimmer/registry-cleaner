@@ -1,0 +1,15 @@
+apiVersion: v2
+name: registry-cleaner
+description: >-
+  Prunes all-but-newest manifests from a distribution/registry (Docker Registry
+  v2) and reclaims disk by running `registry garbage-collect` in the registry pod.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - registry
+  - distribution
+  - garbage-collection
+  - cleanup
+maintainers:
+  - name: Oli Zimpasser

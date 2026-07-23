@@ -1,0 +1,110 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "registry-cleaner.fullname" . }}
+  labels:
+    {{- include "registry-cleaner.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  concurrencyPolicy: {{ .Values.concurrencyPolicy }}
+  suspend: {{ .Values.suspend }}
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "registry-cleaner.selectorLabels" . | nindent 12 }}
+          {{- with .Values.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "registry-cleaner.serviceAccountName" . }}
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: cleaner
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              {{- with .Values.securityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              command: ["/bin/sh", "/scripts/clean.sh"]
+              env:
+                - name: REGISTRY_URL
+                  value: {{ .Values.registry.url | quote }}
+                - name: DRY_RUN
+                  value: {{ .Values.dryRun | quote }}
+                - name: INSECURE
+                  value: {{ .Values.registry.insecure | quote }}
+                - name: PAGE_SIZE
+                  value: {{ .Values.registry.pageSize | quote }}
+                - name: GC_ENABLED
+                  value: {{ .Values.gc.enabled | quote }}
+                - name: GC_DELETE_UNTAGGED
+                  value: {{ .Values.gc.deleteUntagged | quote }}
+                - name: REGISTRY_NAMESPACE
+                  value: {{ .Values.registry.namespace | quote }}
+                - name: REGISTRY_SELECTOR
+                  value: {{ .Values.registry.selector | quote }}
+                - name: REGISTRY_CONFIG
+                  value: {{ .Values.registry.configPath | quote }}
+                {{- if .Values.registry.auth.existingSecret }}
+                - name: REGISTRY_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.registry.auth.existingSecret }}
+                      key: username
+                - name: REGISTRY_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.registry.auth.existingSecret }}
+                      key: password
+                {{- else if .Values.registry.auth.username }}
+                - name: REGISTRY_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "registry-cleaner.fullname" . }}-auth
+                      key: username
+                - name: REGISTRY_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "registry-cleaner.fullname" . }}-auth
+                      key: password
+                {{- end }}
+              {{- with .Values.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ include "registry-cleaner.fullname" . }}
+                defaultMode: 0555
+            - name: tmp
+              emptyDir: {}

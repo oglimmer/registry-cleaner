@@ -1,0 +1,83 @@
+# -- Cron schedule for the cleanup job (standard cron syntax). Default: daily 03:00.
+schedule: "0 3 * * *"
+# -- Don't start a new run if the previous one is still going.
+concurrencyPolicy: Forbid
+# -- Set true to pause the CronJob without deleting it.
+suspend: false
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+# -- Kill a run that overruns this many seconds (safety net around GC).
+activeDeadlineSeconds: 3600
+backoffLimit: 1
+
+image:
+  # alpine/k8s bundles kubectl + curl + jq, everything the script needs.
+  repository: alpine/k8s
+  tag: "1.31.1"
+  pullPolicy: IfNotPresent
+
+# -- When true, log every intended deletion / GC but change nothing. START HERE.
+dryRun: true
+
+registry:
+  # -- Base URL of the registry HTTP API reachable from this job.
+  url: "http://registry-service.container-registry.svc.cluster.local:5000"
+  # -- Skip TLS verification (self-signed certs).
+  insecure: false
+  auth:
+    # -- Basic-auth username (leave empty for anonymous registries).
+    username: ""
+    # -- Basic-auth password. Prefer existingSecret over inlining this.
+    password: ""
+    # -- Name of a pre-existing Secret with keys `username` and `password`.
+    #    Takes precedence over the inline username/password above.
+    existingSecret: ""
+  # -- Namespace the registry pod runs in (used for GC exec + RBAC).
+  namespace: "container-registry"
+  # -- Label selector that identifies the registry pod for `kubectl exec`.
+  #    The registry runs as StatefulSet "registry" (pod registry-0) with this label.
+  selector: "app=registry"
+  # -- Path to the registry config file INSIDE the registry container.
+  configPath: "/etc/distribution/config.yml"
+  # -- Page size for _catalog / tags list requests. Raise if you have more
+  #    than this many repos or tags (the API paginates; see README).
+  pageSize: 10000
+
+gc:
+  # -- Run `registry garbage-collect` after pruning to actually free disk.
+  enabled: true
+  # -- Pass `-m/--delete-untagged` so now-orphaned manifests are collected too.
+  deleteUntagged: true
+
+serviceAccount:
+  create: true
+  # -- Name override; generated from the release name when empty.
+  name: ""
+  annotations: {}
+
+rbac:
+  # -- Create the Role/RoleBinding granting pod get+exec in registry.namespace.
+  #    Required for gc.enabled=true.
+  create: true
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

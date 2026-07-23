@@ -1,0 +1,8 @@
+# Helm
+*.tgz
+charts/
+# Editors / OS
+.DS_Store
+*.swp
+*.bak
+*.tmp
