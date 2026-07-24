@@ -49,10 +49,20 @@ spec:
               value: {{ .Release.Namespace | quote }}
             - name: CRONJOB_NAME
               value: {{ include "registry-cleaner.fullname" . | quote }}
+            - name: SCAN_INTERVAL_SECONDS
+              value: {{ .Values.viewer.scanIntervalSeconds | quote }}
             - name: SCAN_TIMEOUT_SECONDS
               value: {{ .Values.viewer.scanTimeoutSeconds | quote }}
+            - name: REQUEST_TIMEOUT_SECONDS
+              value: {{ .Values.viewer.requestTimeoutSeconds | quote }}
+            - name: RETRY_INTERVAL_SECONDS
+              value: {{ .Values.viewer.retryIntervalSeconds | quote }}
             - name: SCAN_CONCURRENCY
               value: {{ .Values.viewer.scanConcurrency | quote }}
+            - name: TAG_CONCURRENCY
+              value: {{ .Values.viewer.tagConcurrency | quote }}
+            - name: REGISTRY_CONCURRENCY
+              value: {{ .Values.viewer.registryConcurrency | quote }}
             {{- if .Values.registry.auth.existingSecret }}
             - name: REGISTRY_USER
               valueFrom:

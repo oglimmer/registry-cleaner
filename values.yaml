@@ -66,10 +66,28 @@ viewer:
   # -- Pull secret for the viewer image (its own registry may need auth).
   imagePullSecrets:
     - name: oglimmerregistrykey
-  # -- Overall timeout for one registry scan (repos walked in parallel).
-  scanTimeoutSeconds: 25
+  # The registry walk runs as a background pass, not inside the HTTP request:
+  # a registry on network storage answers each call in seconds, so a few hundred
+  # calls take minutes. The UI reads the latest snapshot and shows repositories
+  # as the pass fills them in. Manifest details are cached by digest (immutable),
+  # so every pass after the first is much cheaper.
+  # -- How often a full background scan pass starts.
+  scanIntervalSeconds: 300
+  # -- Hard cap on one scan pass. Must comfortably exceed a full walk.
+  scanTimeoutSeconds: 900
+  # -- Ceiling on a SINGLE registry request. Must clear the registry's worst
+  #    response, not its typical one: a busy /v2/_catalog on network storage has
+  #    been measured at over 30s, and a timeout here fails the whole pass.
+  requestTimeoutSeconds: 120
+  # -- How soon to retry after a pass failed at the catalog (vs. the full interval).
+  retryIntervalSeconds: 30
   # -- How many repositories to scan concurrently.
   scanConcurrency: 8
+  # -- How many tags to resolve concurrently within one repository.
+  tagConcurrency: 4
+  # -- Ceiling on total in-flight registry requests, across all the above.
+  #    Raise carefully: a slow registry gets slower under load.
+  registryConcurrency: 16
   resources:
     requests:
       cpu: 10m

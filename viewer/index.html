@@ -182,6 +182,17 @@
     border-top: 1px solid var(--line);
   }
 
+  /* Session / error banner */
+  .banner {
+    display: none; align-items: center; gap: .75rem; flex-wrap: wrap;
+    background: color-mix(in srgb, var(--bad) 12%, var(--panel));
+    border: 1px solid color-mix(in srgb, var(--bad) 40%, var(--line));
+    color: var(--ink); border-radius: 12px; padding: .8rem 1rem; margin-bottom: 1.25rem; font-size: .9rem;
+  }
+  .banner.show { display: flex; }
+  .banner .grow { flex: 1; min-width: 12rem; }
+  .banner strong { font-weight: 650; }
+
   .toast {
     position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%) translateY(1rem);
     background: var(--ink); color: var(--bg); padding: .7rem 1.1rem; border-radius: 10px; font-size: .88rem;
@@ -207,12 +218,21 @@
     </div>
     <div class="actions">
       <span class="refreshed"><span class="dot" id="livedot"></span><span id="refreshed">loading…</span></span>
+      <button id="rescan" class="ghost" title="Re-walk the registry now">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        Rescan
+      </button>
       <button id="run">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
         Run cleanup now
       </button>
     </div>
   </header>
+
+  <div class="banner" id="banner" role="alert">
+    <span class="grow" id="banner-text"></span>
+    <button id="banner-action">Reload</button>
+  </div>
 
   <section class="tiles" id="tiles" aria-label="Summary">
     <div class="tile"><div class="k">Repositories</div><div class="v skel" id="t-repos">—</div><div class="foot" id="t-repos-foot"></div></div>
@@ -259,10 +279,47 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const REFRESH_MS = 30000;
+const REFRESH_MS = 15000;
 let timer = null;
+let stopped = false;              // set once the session has expired
 const expanded = new Set();       // repo names currently drilled into
 const detailCache = new Map();    // repo name -> last /api/repo payload
+
+// The Ingress OIDC middleware answers an expired session with a 302 to the
+// identity provider. With the default redirect mode fetch() follows that
+// cross-origin and the browser blocks it, surfacing as a bare "NetworkError"
+// that looks like the app is broken. redirect:"manual" turns it into an opaque
+// response we can recognise and report as what it is: sign in again.
+class AuthExpired extends Error {
+  constructor() { super("session expired"); this.name = "AuthExpired"; }
+}
+
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(path, { redirect: "manual", ...opts });
+  if (res.type === "opaqueredirect" || res.status === 0) throw new AuthExpired();
+  if (res.status === 401 || res.status === 403) throw new AuthExpired();
+  if (!res.ok) throw new Error("HTTP " + res.status + " " + res.statusText);
+  return res;
+}
+
+function showBanner(text, actionLabel, onAction) {
+  $("banner-text").innerHTML = text;
+  const btn = $("banner-action");
+  btn.textContent = actionLabel;
+  btn.onclick = onAction;
+  $("banner").classList.add("show");
+}
+
+function sessionExpired() {
+  if (stopped) return;
+  stopped = true;
+  clearTimeout(timer);
+  showBanner("<strong>Session expired.</strong> Your single sign-on session timed out, so the page can no longer load data.",
+             "Sign in again", () => location.reload());
+  $("refreshed").textContent = "signed out";
+  $("livedot").classList.remove("live");
+  $("livedot").style.background = "var(--bad)";
+}
 
 function relTime(iso) {
   if (!iso) return "—";
@@ -301,11 +358,13 @@ function renderTiles(s) {
   const unset = v => (v === undefined || v === null);
   $("t-repos").textContent = inv.error ? "—" : fmt(inv.repoCount);
   $("t-repos").classList.remove("skel");
-  $("t-repos-foot").textContent = inv.partial ? "partial scan (timed out)" : `${fmt(inv.tags)} tags`;
+  $("t-repos-foot").textContent = inv.pending
+    ? `${fmt(inv.scanned)} of ${fmt(inv.repoCount)} scanned`
+    : `${fmt(inv.tags)} tags`;
 
   $("t-manifests").textContent = inv.error ? "—" : fmt(inv.manifests);
   $("t-manifests").classList.remove("skel");
-  $("t-manifests-foot").textContent = inv.error ? "" : "across all repos";
+  $("t-manifests-foot").textContent = inv.error ? "" : (inv.pending ? "scanned repos so far" : "across all repos");
 
   const p = $("t-prunable");
   p.innerHTML = inv.error ? "—" : `${fmt(inv.prunable)}<small>manifest${inv.prunable === 1 ? "" : "s"}</small>`;
@@ -333,19 +392,36 @@ function renderTiles(s) {
 function renderTable(inv) {
   const body = $("inv-body");
   const meta = $("inv-meta");
-  if (inv.error) {
+  const repos = inv.repos || [];
+  // A registry error doesn't invalidate the last good snapshot — keep showing
+  // it and report the failure alongside, rather than blanking the table.
+  if (inv.error && !repos.length) {
     body.innerHTML = `<tr><td colspan="5" class="err">Could not reach registry: ${esc(inv.error)}</td></tr>`;
     meta.textContent = "";
     return;
   }
-  const repos = inv.repos || [];
-  meta.textContent = `${fmt(repos.length)} repos · scanned in ${(inv.tookMs / 1000).toFixed(1)}s${inv.partial ? " · partial" : ""}`;
+  const bits = [`${fmt(repos.length)} repos`];
+  if (inv.scanning) bits.push(`scanning… ${fmt(inv.scanned)}/${fmt(inv.repoCount)}`);
+  else if (inv.updatedAt) bits.push(`scanned ${relTime(inv.updatedAt)} in ${(inv.tookMs / 1000).toFixed(1)}s`);
+  if (inv.notice) bits.push(inv.notice);
+  if (inv.error) bits.push("registry error: " + inv.error);
+  meta.textContent = bits.join(" · ");
   if (!repos.length) {
-    body.innerHTML = `<tr><td colspan="5" class="empty">Registry is empty — no repositories.</td></tr>`;
+    body.innerHTML = (inv.scanning || !inv.updatedAt)
+      ? `<tr><td colspan="5" class="empty skel">Scanning registry…</td></tr>`
+      : `<tr><td colspan="5" class="empty">Registry is empty — no repositories.</td></tr>`;
     return;
   }
   const maxManifests = Math.max(1, ...repos.map(r => r.manifests || 0));
   body.innerHTML = repos.map(r => {
+    if (r.pending) {
+      return `<tr class="repo-row" data-repo="${esc(r.name)}">
+        <td><button class="repo-btn" aria-expanded="false"><svg class="tw" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="repo">${esc(r.name)}</span></button></td>
+        <td class="num skel">—</td><td class="num skel">—</td>
+        <td class="num"><span class="ago skel">not scanned yet</span></td>
+        <td class="num skel">—</td>
+      </tr>`;
+    }
     const pr = r.prunable || 0;
     const barW = Math.round((pr / maxManifests) * 100);
     const prCls = pr > 0 ? "some" : "zero";
@@ -395,19 +471,29 @@ function insertDetail(name, tr) {
   }
   const wrap = d.querySelector(".detail-wrap");
   const cached = detailCache.get(name);
-  wrap.innerHTML = cached ? renderDetail(cached) : `<div class="detail-loading">Loading manifests…</div>`;
+  if (!cached && !wrap.innerHTML) wrap.innerHTML = `<div class="detail-loading">Loading manifests… (first scan of a repository can take a moment)</div>`;
+  else if (cached) wrap.innerHTML = renderDetail(cached);
   fetchDetail(name); // refresh in the background; updates in place when done
 }
 
+const inflight = new Set();       // repos with a detail request in flight
+
 async function fetchDetail(name) {
+  // A repo the scanner has not reached yet is walked on demand, which can take
+  // a while. Without this guard the periodic refresh would queue another walk
+  // every REFRESH_MS and pile them up.
+  if (inflight.has(name)) return;
+  inflight.add(name);
   try {
-    const res = await fetch("/api/repo?name=" + encodeURIComponent(name));
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    const res = await apiFetch("/api/repo?name=" + encodeURIComponent(name));
     const data = await res.json();
     detailCache.set(name, data);
     paintDetail(name, renderDetail(data));
   } catch (e) {
+    if (e instanceof AuthExpired) { sessionExpired(); return; }
     if (!detailCache.has(name)) paintDetail(name, `<div class="detail-err">Could not load: ${esc(e.message || String(e))}</div>`);
+  } finally {
+    inflight.delete(name);
   }
 }
 
@@ -477,17 +563,20 @@ function renderLog(lr) {
 }
 
 async function load() {
+  if (stopped) return;
   try {
-    const res = await fetch("/api/state", { headers: { "Accept": "application/json" } });
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    const res = await apiFetch("/api/state", { headers: { "Accept": "application/json" } });
     const s = await res.json();
     renderTiles(s);
     renderTable(s.inventory || {});
     renderLog(s.lastRun || {});
+    $("banner").classList.remove("show");
     $("refreshed").textContent = "updated " + new Date().toLocaleTimeString("en-US", { hour12: false });
     $("livedot").classList.add("live");
     $("livedot").style.background = "var(--ok)";
   } catch (e) {
+    if (e instanceof AuthExpired) { sessionExpired(); return; }
+    showBanner(`<strong>Could not reach the viewer.</strong> ${esc(e.message || String(e))}`, "Retry", () => { $("banner").classList.remove("show"); load(); });
     $("refreshed").textContent = "refresh failed";
     $("livedot").classList.remove("live");
     $("livedot").style.background = "var(--bad)";
@@ -495,6 +584,7 @@ async function load() {
 }
 
 function schedule() {
+  if (stopped) return;
   clearTimeout(timer);
   timer = setTimeout(async () => { await load(); schedule(); }, REFRESH_MS);
 }
@@ -505,15 +595,30 @@ $("run").addEventListener("click", async () => {
   const orig = btn.innerHTML;
   btn.innerHTML = "Starting…";
   try {
-    const res = await fetch("/run", { method: "POST" });
-    if (!res.ok) throw new Error(await res.text());
+    const res = await apiFetch("/run", { method: "POST" });
     const j = await res.json();
     toast("Started " + (j.job || "cleanup") + " — logs will appear shortly.");
     setTimeout(load, 1500);
   } catch (e) {
-    toast("Failed to start: " + (e.message || e));
+    if (e instanceof AuthExpired) sessionExpired();
+    else toast("Failed to start: " + (e.message || e));
   } finally {
     btn.innerHTML = orig;
+    btn.disabled = false;
+  }
+});
+
+$("rescan").addEventListener("click", async () => {
+  const btn = $("rescan");
+  btn.disabled = true;
+  try {
+    await apiFetch("/api/rescan", { method: "POST" });
+    toast("Rescan queued — the table fills in as repositories are walked.");
+    setTimeout(load, 1000);
+  } catch (e) {
+    if (e instanceof AuthExpired) sessionExpired();
+    else toast("Rescan failed: " + (e.message || e));
+  } finally {
     btn.disabled = false;
   }
 });

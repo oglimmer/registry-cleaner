@@ -65,14 +65,42 @@ created_ts() {
 # ---- prune --------------------------------------------------------------
 log "registry-cleaner starting (dry-run=${DRY_RUN}) against ${REGISTRY_URL}"
 
-REPOS="$(reg_get "/v2/_catalog?n=${PAGE_SIZE}" | jq -r '.repositories[]?' || true)"
+# Fetch the catalog into a file first. Piping straight into jq would hide a
+# failed request behind jq's exit status and report an unreachable registry as
+# "no repositories" — a silent no-op that looks like a successful run. Because
+# CURL_OPTS carries --fail-with-body, the file holds the registry's own error
+# document on failure, which is what we want in the log.
+CATALOG="$(mktemp)"
+CATALOG_ERR="$(mktemp)"
+if ! reg_get "/v2/_catalog?n=${PAGE_SIZE}" >"$CATALOG" 2>"$CATALOG_ERR"; then
+  log "ERROR could not list repositories from ${REGISTRY_URL}: $(tr '\n' ' ' <"$CATALOG_ERR")"
+  log "ERROR registry response: $(head -c 500 "$CATALOG")"
+  rm -f "$CATALOG" "$CATALOG_ERR"
+  exit 1
+fi
+if ! REPOS="$(jq -r '.repositories[]?' <"$CATALOG" 2>/dev/null)"; then
+  log "ERROR catalog was not valid JSON: $(head -c 500 "$CATALOG")"
+  rm -f "$CATALOG" "$CATALOG_ERR"
+  exit 1
+fi
+rm -f "$CATALOG" "$CATALOG_ERR"
+
 if [ -z "$REPOS" ]; then
-  log "no repositories found; nothing to prune"
+  log "registry reports no repositories; nothing to prune"
 fi
 
 DELETED=0
 for repo in $REPOS; do
-  TAGS="$(reg_get "/v2/${repo}/tags/list?n=${PAGE_SIZE}" | jq -r '.tags[]?' 2>/dev/null || true)"
+  # Same reasoning as the catalog: distinguish "no tags" from "the request
+  # failed", so a broken repo is reported instead of quietly looking empty.
+  TAGS_FILE="$(mktemp)"
+  if ! reg_get "/v2/${repo}/tags/list?n=${PAGE_SIZE}" >"$TAGS_FILE" 2>/dev/null; then
+    log "${repo}: WARNING could not list tags ($(head -c 200 "$TAGS_FILE")); skipping"
+    rm -f "$TAGS_FILE"
+    continue
+  fi
+  TAGS="$(jq -r '.tags[]?' <"$TAGS_FILE" 2>/dev/null || true)"
+  rm -f "$TAGS_FILE"
   if [ -z "$TAGS" ]; then
     log "${repo}: no tags, skipping"
     continue

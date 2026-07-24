@@ -1,14 +1,21 @@
 // registry-cleaner-viewer: a focused UI for the registry-cleaner CronJob.
 //
 //	GET  /            single-page UI (embedded index.html)
-//	GET  /api/state   JSON: live registry inventory + last run + CronJob config
+//	GET  /api/state   JSON: registry inventory snapshot + last run + CronJob config
+//	GET  /api/repo    JSON: one repo's manifests (drill-down)
+//	POST /api/rescan  kick the background scanner now
 //	POST /run         create a Job from the cleaner CronJob ("Run cleanup now")
 //	GET  /healthz
 //
 // The inventory is computed by walking the registry HTTP API exactly the way
 // scripts/clean.sh does (catalog -> tags -> manifest digests -> image "created"
 // timestamp), so the table doubles as an always-on dry-run preview of what the
-// next run would prune. Job status/logs and "run now" talk to the Kubernetes API
+// next run would prune. That walk is far too slow to do inside a request — a
+// registry on network storage answers in seconds, so a few hundred requests add
+// up to minutes — so it runs as a background pass that publishes each repo as
+// it lands, and requests only read the resulting snapshot. Manifest facts are
+// cached by digest (immutable), which makes every pass after the first much
+// cheaper. Job status/logs and "run now" talk to the Kubernetes API
 // directly with the in-cluster ServiceAccount token — no kubectl, so the image
 // stays a single static binary. The viewer holds no state of its own; auth is
 // enforced in front by a Traefik OIDC middleware on the Ingress.
@@ -31,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "embed"
@@ -44,11 +52,31 @@ var (
 	registryUser = os.Getenv("REGISTRY_USER")
 	registryPass = os.Getenv("REGISTRY_PASSWORD")
 	insecure     = envOr("INSECURE", "false") == "true"
-	pageSize     = envOr("PAGE_SIZE", "10000")
+	pageSize     = envOr("PAGE_SIZE", "1000")
 	namespace    = envOr("NAMESPACE", "default")
 	cronjobName  = envOr("CRONJOB_NAME", "registry-cleaner")
-	scanTimeout  = time.Duration(atoiOr("SCAN_TIMEOUT_SECONDS", 25)) * time.Second
+
+	// Scanner tuning. A registry on slow storage answers a single request in
+	// seconds, so a full walk takes minutes — far longer than a browser will
+	// wait. The scan therefore runs in the background and publishes results as
+	// they land; HTTP handlers only ever read the snapshot.
+	scanInterval = time.Duration(atoiOr("SCAN_INTERVAL_SECONDS", 300)) * time.Second
+	scanDeadline = time.Duration(atoiOr("SCAN_TIMEOUT_SECONDS", 900)) * time.Second
 	scanWorkers  = atoiOr("SCAN_CONCURRENCY", 8)
+	tagWorkers   = atoiOr("TAG_CONCURRENCY", 4)
+
+	// Per-request ceiling. This has to clear the registry's *worst* single
+	// response, not its typical one: a busy /v2/_catalog on network storage has
+	// been seen taking over 30s, and a timeout here fails the whole pass.
+	requestTimeout = time.Duration(atoiOr("REQUEST_TIMEOUT_SECONDS", 120)) * time.Second
+
+	// How soon to retry after a pass died at the catalog, instead of waiting out
+	// the full interval with nothing to show.
+	retryInterval = time.Duration(atoiOr("RETRY_INTERVAL_SECONDS", 30)) * time.Second
+
+	// regInflight caps concurrent registry requests globally, so nesting
+	// repo-level and tag-level parallelism can never stampede the registry.
+	regInflight = make(chan struct{}, atoiOr("REGISTRY_CONCURRENCY", 16))
 )
 
 func envOr(key, def string) string {
@@ -72,36 +100,64 @@ const acceptManifests = "application/vnd.docker.distribution.manifest.v2+json, "
 	"application/vnd.oci.image.index.v1+json"
 
 var httpClient = &http.Client{
-	Timeout: 20 * time.Second,
+	Timeout: requestTimeout,
 	Transport: &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: insecure},
 		MaxIdleConnsPerHost: 16,
 	},
 }
 
-func regRequest(ctx context.Context, method, path string) (*http.Response, error) {
+// regReply is one buffered registry response. Bodies here are small JSON
+// documents (catalog, tag list, manifest, config blob), so reading them fully
+// costs nothing and lets the in-flight slot be released before the caller does
+// anything else — in particular before it issues a nested request. Holding a
+// slot across a nested call would deadlock as soon as every slot is held by a
+// goroutine waiting for one.
+type regReply struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func regDo(ctx context.Context, method, path string) (regReply, error) {
 	req, err := http.NewRequestWithContext(ctx, method, registryURL+path, nil)
 	if err != nil {
-		return nil, err
+		return regReply{}, err
 	}
 	req.Header.Set("Accept", acceptManifests)
 	if registryUser != "" {
 		req.SetBasicAuth(registryUser, registryPass)
 	}
-	return httpClient.Do(req)
+
+	select {
+	case regInflight <- struct{}{}:
+	case <-ctx.Done():
+		return regReply{}, ctx.Err()
+	}
+	defer func() { <-regInflight }()
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return regReply{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return regReply{}, err
+	}
+	return regReply{status: resp.StatusCode, header: resp.Header, body: body}, nil
 }
 
 // regJSON does a GET and decodes the body into v.
 func regJSON(ctx context.Context, path string, v any) error {
-	resp, err := regRequest(ctx, http.MethodGet, path)
+	rep, err := regDo(ctx, http.MethodGet, path)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: %s", path, resp.Status)
+	if rep.status != http.StatusOK {
+		return fmt.Errorf("GET %s: HTTP %d", path, rep.status)
 	}
-	return json.NewDecoder(resp.Body).Decode(v)
+	return json.Unmarshal(rep.body, v)
 }
 
 // ---- registry inventory -------------------------------------------------
@@ -114,6 +170,7 @@ type repoInfo struct {
 	Prunable      int    `json:"prunable"`      // manifests the next run would delete
 	PrunableBytes int64  `json:"prunableBytes"` // summed size of those manifests (estimate)
 	Warning       string `json:"warning"`       // set when the repo would be skipped
+	Pending       bool   `json:"pending"`       // in the catalog, not scanned yet
 }
 
 type inventory struct {
@@ -123,8 +180,12 @@ type inventory struct {
 	TagCount      int        `json:"tags"`
 	Prunable      int        `json:"prunable"`
 	PrunableBytes int64      `json:"prunableBytes"`
-	Partial       bool       `json:"partial"` // scan hit the timeout
-	Error         string     `json:"error"`
+	Scanning      bool       `json:"scanning"` // a pass is running right now
+	Scanned       int        `json:"scanned"`  // repos with data
+	Pending       int        `json:"pending"`  // repos still waiting for a first scan
+	UpdatedAt     string     `json:"updatedAt"`
+	Notice        string     `json:"notice"` // non-fatal (e.g. pass timed out)
+	Error         string     `json:"error"`  // fatal: registry unreachable
 	TookMs        int64      `json:"tookMs"`
 }
 
@@ -137,13 +198,93 @@ type manifestFacts struct {
 	HasTime   bool
 }
 
+// A manifest's content is immutable for a given digest, so its facts are cached
+// for the process lifetime. After the first pass a rescan costs only the
+// catalog, one tags/list per repo and one HEAD per tag — roughly a third of the
+// requests, which matters a lot when each one takes seconds.
+var (
+	factsMu    sync.RWMutex
+	factsCache = map[string]manifestFacts{}
+)
+
+func inspectCached(ctx context.Context, repo, digest string) manifestFacts {
+	key := repo + "@" + digest
+	factsMu.RLock()
+	f, ok := factsCache[key]
+	factsMu.RUnlock()
+	if ok {
+		return f
+	}
+	f = inspectManifest(ctx, repo, digest)
+	if f.HasTime || f.Size > 0 { // never cache a failed lookup
+		factsMu.Lock()
+		factsCache[key] = f
+		factsMu.Unlock()
+	}
+	return f
+}
+
+// parallelFor runs fn(0..n-1) across at most `workers` goroutines, stopping
+// early if ctx is cancelled.
+func parallelFor(ctx context.Context, n, workers int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > n {
+		workers = n
+	}
+	var next int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(atomic.AddInt64(&next, 1)) - 1
+				if i >= n || ctx.Err() != nil {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func catalog(ctx context.Context) ([]string, error) {
 	var out struct {
 		Repositories []string `json:"repositories"`
 	}
-	err := regJSON(ctx, "/v2/_catalog?n="+pageSize, &out)
+	if err := regJSON(ctx, "/v2/_catalog?n="+pageSize, &out); err != nil {
+		return nil, err
+	}
 	sort.Strings(out.Repositories)
-	return out.Repositories, err
+	return out.Repositories, nil
+}
+
+// catalogWithRetry retries the catalog before giving up on a whole pass. It is
+// the single request that can fail everything, and it is also the slowest and
+// most erratic one the registry serves.
+func catalogWithRetry(ctx context.Context, attempts int) ([]string, error) {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			select {
+			case <-time.After(time.Duration(i) * 5 * time.Second):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		var repos []string
+		if repos, err = catalog(ctx); err == nil {
+			return repos, nil
+		}
+		log.Printf("scan: catalog attempt %d/%d failed: %v", i+1, attempts, err)
+	}
+	return nil, err
 }
 
 func repoTags(ctx context.Context, repo string) ([]string, error) {
@@ -157,12 +298,11 @@ func repoTags(ctx context.Context, repo string) ([]string, error) {
 // manifestDigest resolves a tag to the manifest digest the registry reports in
 // the Docker-Content-Digest header (matches `reg_head` in clean.sh).
 func manifestDigest(ctx context.Context, repo, tag string) string {
-	resp, err := regRequest(ctx, http.MethodHead, "/v2/"+repo+"/manifests/"+tag)
+	rep, err := regDo(ctx, http.MethodHead, "/v2/"+repo+"/manifests/"+tag)
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
-	return resp.Header.Get("Docker-Content-Digest")
+	return rep.header.Get("Docker-Content-Digest")
 }
 
 // inspectManifest reads a manifest's image "created" timestamp and total size
@@ -170,12 +310,8 @@ func manifestDigest(ctx context.Context, repo, tag string) string {
 // manifest-lists / OCI indexes. Size is always computed when available; HasTime
 // says whether a usable "created" was found.
 func inspectManifest(ctx context.Context, repo, ref string) manifestFacts {
-	resp, err := regRequest(ctx, http.MethodGet, "/v2/"+repo+"/manifests/"+ref)
-	if err != nil {
-		return manifestFacts{}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	rep, err := regDo(ctx, http.MethodGet, "/v2/"+repo+"/manifests/"+ref)
+	if err != nil || rep.status != http.StatusOK {
 		return manifestFacts{}
 	}
 	var m struct {
@@ -191,7 +327,7 @@ func inspectManifest(ctx context.Context, repo, ref string) manifestFacts {
 			Digest string `json:"digest"`
 		} `json:"manifests"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	if err := json.Unmarshal(rep.body, &m); err != nil {
 		return manifestFacts{}
 	}
 	if strings.Contains(m.MediaType, "manifest.list") || strings.Contains(m.MediaType, "image.index") {
@@ -229,50 +365,7 @@ func newestDigest(facts map[string]manifestFacts) (keep string, any bool) {
 	return keep, any
 }
 
-// scanRepo mirrors the per-repo decision in clean.sh: collapse tags to unique
-// manifests, find the newest by image "created", and count/size how many the
-// next run would delete.
-func scanRepo(ctx context.Context, repo string) repoInfo {
-	info := repoInfo{Name: repo}
-	tags, err := repoTags(ctx, repo)
-	if err != nil {
-		info.Warning = "tags unavailable"
-		return info
-	}
-	info.Tags = len(tags)
-
-	facts := map[string]manifestFacts{}
-	for _, tag := range tags {
-		dgst := manifestDigest(ctx, repo, tag)
-		if dgst == "" {
-			continue
-		}
-		if _, ok := facts[dgst]; !ok {
-			facts[dgst] = inspectManifest(ctx, repo, tag)
-		}
-	}
-
-	info.Manifests = len(facts)
-	if info.Manifests <= 1 {
-		return info // nothing to prune
-	}
-	keep, any := newestDigest(facts)
-	if !any {
-		// No timestamp anywhere: clean.sh skips the whole repo rather than guess.
-		info.Warning = "no image timestamp — skipped"
-		return info
-	}
-	info.Newest = facts[keep].Created.UTC().Format(time.RFC3339)
-	info.Prunable = info.Manifests - 1
-	for dg, f := range facts {
-		if dg != keep {
-			info.PrunableBytes += f.Size
-		}
-	}
-	return info
-}
-
-// ---- per-repo drill-down ------------------------------------------------
+// ---- per-repo scan ------------------------------------------------------
 
 type manifestDetail struct {
 	Digest    string   `json:"digest"`
@@ -292,47 +385,66 @@ type repoDetail struct {
 	Error         string           `json:"error"`
 }
 
-// repoNameRe validates a registry repository path before it is used in a URL.
-var repoNameRe = regexp.MustCompile(`^[a-z0-9]+(?:[._/-][a-z0-9]+)*$`)
-
-// scanRepoDetail resolves every manifest in one repo — its tags, created time,
-// size, and whether the next run keeps or prunes it.
-func scanRepoDetail(ctx context.Context, repo string) repoDetail {
+// scanRepoFull resolves every manifest in one repo — its tags, created time,
+// size, and whether the next run keeps or prunes it. It is the single source of
+// truth for both the inventory row and the drill-down, so the two can never
+// disagree, and mirrors the per-repo decision in clean.sh.
+func scanRepoFull(ctx context.Context, repo string) (repoDetail, repoInfo) {
 	d := repoDetail{Name: repo, Manifests: []manifestDetail{}}
+	info := repoInfo{Name: repo}
+
 	tags, err := repoTags(ctx, repo)
 	if err != nil {
 		d.Error = err.Error()
-		return d
+		info.Warning = "tags unavailable"
+		return d, info
 	}
+	info.Tags = len(tags)
+
+	// Resolve tag -> digest in parallel. One HEAD per tag is the bulk of a
+	// rescan once manifest facts are cached, so doing it serially would make a
+	// repo with many tags take minutes on its own.
+	digests := make([]string, len(tags))
+	parallelFor(ctx, len(tags), tagWorkers, func(i int) {
+		digests[i] = manifestDigest(ctx, repo, tags[i])
+	})
 
 	byDigest := map[string]*manifestDetail{}
-	facts := map[string]manifestFacts{}
 	var order []string
-	for _, tag := range tags {
-		dg := manifestDigest(ctx, repo, tag)
+	for i, dg := range digests {
 		if dg == "" {
 			continue
 		}
 		md, ok := byDigest[dg]
 		if !ok {
-			f := inspectManifest(ctx, repo, tag)
-			facts[dg] = f
-			md = &manifestDetail{Digest: dg, Size: f.Size, MultiArch: f.MultiArch}
-			if f.HasTime {
-				md.Created = f.Created.UTC().Format(time.RFC3339)
-			}
+			md = &manifestDetail{Digest: dg}
 			byDigest[dg] = md
 			order = append(order, dg)
 		}
-		md.Tags = append(md.Tags, tag)
+		md.Tags = append(md.Tags, tags[i])
 	}
 
-	keep, any := newestDigest(facts)
-	for _, dg := range order {
+	// Inspect each unique manifest once, by digest so the result is cacheable.
+	got := make([]manifestFacts, len(order))
+	parallelFor(ctx, len(order), tagWorkers, func(i int) {
+		got[i] = inspectCached(ctx, repo, order[i])
+	})
+	facts := make(map[string]manifestFacts, len(order))
+	for i, dg := range order {
+		facts[dg] = got[i]
+		byDigest[dg].Size = got[i].Size
+		byDigest[dg].MultiArch = got[i].MultiArch
+		if got[i].HasTime {
+			byDigest[dg].Created = got[i].Created.UTC().Format(time.RFC3339)
+		}
 		d.Manifests = append(d.Manifests, *byDigest[dg])
 	}
+	info.Manifests = len(order)
+
+	keep, any := newestDigest(facts)
 	switch {
-	case len(byDigest) > 1 && any:
+	case len(order) > 1 && any:
+		info.Newest = facts[keep].Created.UTC().Format(time.RFC3339)
 		for i := range d.Manifests {
 			if d.Manifests[i].Digest == keep {
 				d.Manifests[i].Keep = true
@@ -341,10 +453,16 @@ func scanRepoDetail(ctx context.Context, repo string) repoDetail {
 				d.PrunableBytes += d.Manifests[i].Size
 			}
 		}
-	case len(byDigest) > 1 && !any:
+		info.Prunable, info.PrunableBytes = d.Prunable, d.PrunableBytes
+	case len(order) > 1 && !any:
+		// No timestamp anywhere: clean.sh skips the whole repo rather than guess.
 		d.Warning = "no image timestamp — skipped"
-	case len(d.Manifests) == 1:
+		info.Warning = d.Warning
+	case len(order) == 1:
 		d.Manifests[0].Keep = true
+		if any {
+			info.Newest = facts[keep].Created.UTC().Format(time.RFC3339)
+		}
 	}
 	// Kept manifest first, then newest-created first (unknowns last).
 	sort.SliceStable(d.Manifests, func(i, j int) bool {
@@ -353,64 +471,171 @@ func scanRepoDetail(ctx context.Context, repo string) repoDetail {
 		}
 		return d.Manifests[i].Created > d.Manifests[j].Created
 	})
-	return d
+	return d, info
 }
 
-func scan(ctx context.Context) inventory {
-	start := time.Now()
-	inv := inventory{Repos: []repoInfo{}}
-	repos, err := catalog(ctx)
-	if err != nil {
-		inv.Error = err.Error()
-		inv.TookMs = time.Since(start).Milliseconds()
-		return inv
-	}
+// ---- snapshot store + background scanner --------------------------------
+//
+// A full walk of a registry on slow storage takes minutes, so it cannot happen
+// inside a request: the browser would time out and every partially-scanned repo
+// would look broken. Instead one background pass walks the catalog and
+// publishes each repo as it finishes; handlers only ever read the snapshot and
+// answer instantly.
 
-	results := make([]repoInfo, len(repos))
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for w := 0; w < scanWorkers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				results[i] = scanRepo(ctx, repos[i])
-			}
-		}()
-	}
-	for i := range repos {
-		select {
-		case jobs <- i:
-		case <-ctx.Done():
-			inv.Partial = true
-		}
-		if inv.Partial {
-			break
-		}
-	}
-	close(jobs)
-	wg.Wait()
+type repoState struct {
+	info   repoInfo
+	detail repoDetail
+}
 
-	for _, r := range results {
-		if r.Name == "" {
-			continue // never scanned (timeout)
-		}
-		inv.Repos = append(inv.Repos, r)
-		inv.RepoCount++
-		inv.Manifests += r.Manifests
-		inv.TagCount += r.Tags
-		inv.Prunable += r.Prunable
-		inv.PrunableBytes += r.PrunableBytes
+var (
+	storeMu    sync.RWMutex
+	repoOrder  []string // catalog order — the source of truth for what exists
+	repoSet    = map[string]bool{}
+	repoStates = map[string]*repoState{}
+	scanErr    string // registry unreachable
+	scanNotice string // non-fatal, e.g. the pass ran out of time
+	scanning   bool
+	lastPassAt time.Time
+	lastPassMs int64
+
+	rescan = make(chan struct{}, 1)
+)
+
+// snapshotInventory builds the inventory from whatever has been scanned so far.
+// Repos in the catalog but not yet scanned are reported as pending rather than
+// omitted, so the table never silently hides a repository.
+func snapshotInventory() inventory {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+
+	inv := inventory{
+		Repos:    make([]repoInfo, 0, len(repoOrder)),
+		Error:    scanErr,
+		Notice:   scanNotice,
+		Scanning: scanning,
+		TookMs:   lastPassMs,
 	}
-	// Most-prunable first — that is where the disk savings are.
+	if !lastPassAt.IsZero() {
+		inv.UpdatedAt = lastPassAt.UTC().Format(time.RFC3339)
+	}
+	for _, name := range repoOrder {
+		st, ok := repoStates[name]
+		if !ok {
+			inv.Repos = append(inv.Repos, repoInfo{Name: name, Pending: true})
+			inv.Pending++
+			continue
+		}
+		inv.Repos = append(inv.Repos, st.info)
+		inv.Scanned++
+		inv.Manifests += st.info.Manifests
+		inv.TagCount += st.info.Tags
+		inv.Prunable += st.info.Prunable
+		inv.PrunableBytes += st.info.PrunableBytes
+	}
+	inv.RepoCount = len(repoOrder)
+
+	// Most-prunable first — that is where the disk savings are. Not-yet-scanned
+	// repos sort last so rows don't jump around as the pass fills them in.
 	sort.SliceStable(inv.Repos, func(i, j int) bool {
-		if inv.Repos[i].Prunable != inv.Repos[j].Prunable {
-			return inv.Repos[i].Prunable > inv.Repos[j].Prunable
+		a, b := inv.Repos[i], inv.Repos[j]
+		if a.Pending != b.Pending {
+			return !a.Pending
 		}
-		return inv.Repos[i].Name < inv.Repos[j].Name
+		if a.Prunable != b.Prunable {
+			return a.Prunable > b.Prunable
+		}
+		return a.Name < b.Name
 	})
-	inv.TookMs = time.Since(start).Milliseconds()
 	return inv
+}
+
+func scannerLoop() {
+	for {
+		wait := scanInterval
+		if !runScanPass() {
+			wait = retryInterval // nothing to show — come back sooner
+		}
+		select {
+		case <-time.After(wait):
+		case <-rescan:
+		}
+	}
+}
+
+// runScanPass reports whether it got as far as walking the catalog.
+func runScanPass() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), scanDeadline)
+	defer cancel()
+	start := time.Now()
+
+	repos, err := catalogWithRetry(ctx, 3)
+	if err != nil {
+		storeMu.Lock()
+		scanErr, scanning = err.Error(), false
+		storeMu.Unlock()
+		log.Printf("scan: catalog failed: %v", err)
+		return false
+	}
+
+	storeMu.Lock()
+	scanErr, scanNotice, scanning = "", "", true
+	repoOrder = repos
+	repoSet = make(map[string]bool, len(repos))
+	for _, r := range repos {
+		repoSet[r] = true
+	}
+	for name := range repoStates { // drop repos that disappeared from the catalog
+		if !repoSet[name] {
+			delete(repoStates, name)
+		}
+	}
+	storeMu.Unlock()
+
+	parallelFor(ctx, len(repos), scanWorkers, func(i int) {
+		d, info := scanRepoFull(ctx, repos[i])
+		if ctx.Err() != nil {
+			return // aborted mid-repo: keep the previous result rather than a partial one
+		}
+		storeMu.Lock()
+		repoStates[repos[i]] = &repoState{info: info, detail: d}
+		storeMu.Unlock()
+	})
+
+	took := time.Since(start)
+	storeMu.Lock()
+	scanning, lastPassMs = false, took.Milliseconds()
+	if ctx.Err() == nil {
+		lastPassAt = time.Now()
+	} else {
+		scanNotice = "scan ran out of time after " + scanDeadline.String() + "; some repos may be stale"
+	}
+	storeMu.Unlock()
+	log.Printf("scan: %d repos in %s (err=%v)", len(repos), took.Round(time.Millisecond), ctx.Err())
+	return true
+}
+
+// repoDetailFor serves the drill-down from the snapshot. A repo the scanner has
+// not reached yet is scanned on demand so expanding it still works during the
+// first pass.
+func repoDetailFor(ctx context.Context, name string) (repoDetail, bool) {
+	storeMu.RLock()
+	st, have := repoStates[name]
+	known := repoSet[name]
+	storeMu.RUnlock()
+
+	if have {
+		return st.detail, true
+	}
+	if !known {
+		return repoDetail{}, false
+	}
+	d, info := scanRepoFull(ctx, name)
+	if ctx.Err() == nil {
+		storeMu.Lock()
+		repoStates[name] = &repoState{info: info, detail: d}
+		storeMu.Unlock()
+	}
+	return d, true
 }
 
 // ---- Kubernetes API (in-cluster, no kubectl) ----------------------------
@@ -764,37 +989,56 @@ type state struct {
 }
 
 func handleState(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
-	defer cancel()
-
-	// Registry scan and Kubernetes lookups are independent — run them together.
+	// The inventory comes from the background scanner, so this is only two
+	// fast Kubernetes lookups — it always answers in well under a second.
 	var s state
 	s.RegistryURL = registryURL
 	s.Namespace = namespace
+	s.Inventory = snapshotInventory()
 	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() { defer wg.Done(); s.Inventory = scan(ctx) }()
+	wg.Add(2)
 	go func() { defer wg.Done(); s.LastRun = lastRunState() }()
 	go func() { defer wg.Done(); s.CronJob = cronjobInfo() }()
 	wg.Wait()
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(s)
+	writeJSON(w, s)
 }
 
 func handleRepo(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
-	if name == "" || !repoNameRe.MatchString(name) {
-		http.Error(w, "invalid repo name", http.StatusBadRequest)
+	if name == "" {
+		http.Error(w, "missing repo name", http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
+	// Names are only ever accepted if the catalog reported them, so nothing
+	// caller-controlled reaches a registry URL.
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	d := scanRepoDetail(ctx, name)
+	d, ok := repoDetailFor(ctx, name)
+	if !ok {
+		http.Error(w, "unknown repository", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, d)
+}
+
+// handleRescan kicks the background scanner without waiting for the interval.
+func handleRescan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	select {
+	case rescan <- struct{}{}:
+	default: // a pass is already queued or running
+	}
+	writeJSON(w, map[string]bool{"queued": true})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(d)
+	json.NewEncoder(w).Encode(v)
 }
 
 func handleRun(w http.ResponseWriter, r *http.Request) {
@@ -808,7 +1052,7 @@ func handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"job": name})
+	writeJSON(w, map[string]string{"job": name})
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -824,11 +1068,14 @@ func main() {
 	http.HandleFunc("/", handleIndex)
 	http.HandleFunc("/api/state", handleState)
 	http.HandleFunc("/api/repo", handleRepo)
+	http.HandleFunc("/api/rescan", handleRescan)
 	http.HandleFunc("/run", handleRun)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 
+	go scannerLoop()
+
 	addr := ":8080"
-	log.Printf("registry-cleaner-viewer listening on %s (registry=%s ns=%s cronjob=%s inCluster=%t)",
-		addr, registryURL, namespace, cronjobName, inCluster())
+	log.Printf("registry-cleaner-viewer listening on %s (registry=%s ns=%s cronjob=%s inCluster=%t scanEvery=%s)",
+		addr, registryURL, namespace, cronjobName, inCluster(), scanInterval)
 	log.Fatal(http.ListenAndServe(addr, nil))
 }

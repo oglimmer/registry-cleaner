@@ -72,6 +72,33 @@ the Kubernetes API directly with its in-cluster `ServiceAccount` token. That acc
 read jobs/pods/logs + the CronJob and `create jobs` in the release namespace — it never touches the
 registry pod. Disable the UI entirely with `--set viewer.enabled=false`.
 
+### How the scan works
+
+A full walk is one catalog call, one `tags/list` per repository, and — per tag — a `HEAD` to resolve
+the digest plus (for each *unique* manifest) a manifest `GET` and a config-blob `GET`. On a registry
+backed by network storage a single call takes seconds, so a few dozen repositories add up to minutes.
+
+The viewer therefore **never scans inside an HTTP request**. A background pass walks the catalog and
+publishes each repository as it finishes; `/api/state` only reads the latest snapshot and answers
+immediately. Consequences worth knowing:
+
+- Repositories in the catalog that the current pass has not reached yet are shown as **not scanned
+  yet**, never omitted — the table always lists everything the registry reports.
+- Manifest facts are keyed by digest and cached for the process lifetime (content at a digest is
+  immutable), so passes after the first skip roughly two thirds of the requests.
+- `viewer.scanIntervalSeconds` sets how often a pass runs; **Rescan** in the UI (`POST /api/rescan`)
+  triggers one immediately. `viewer.registryConcurrency` caps total in-flight registry requests, so
+  the UI cannot overload the registry it is inspecting.
+- `viewer.requestTimeoutSeconds` bounds one request and must clear the registry's **worst** response,
+  not its typical one — `/v2/_catalog` here has been measured at over 30s while its median is ~5s,
+  and a timeout on the catalog fails the entire pass. The catalog is retried three times before a
+  pass is abandoned, and a pass that dies there is retried after `retryIntervalSeconds` rather than
+  waiting out the full interval.
+
+If the OIDC session expires, the Ingress answers API calls with a cross-origin redirect to the
+identity provider. The page detects that and says *session expired* with a sign-in button, rather
+than letting the browser report it as an opaque `NetworkError`.
+
 ```
 Browser ──(OIDC SSO)──► viewer ──► registry API      (inventory / prune preview)
                               └──► Kubernetes API     (last-run status + log, "run now")
@@ -135,8 +162,24 @@ kubectl -n container-registry port-forward svc/cleaner-registry-cleaner-viewer 8
 | `viewer.ingress.host` | `registry-cleaner.oglimmer.com` | Public hostname for the UI. |
 | `viewer.ingress.oidcMiddleware` | `default-registry-cleaner-oidc-auth@kubernetescrd` | Traefik OIDC SSO middleware (out-of-band). `""` = no SSO. |
 | `viewer.image.repository` | `registry.oglimmer.com/registry-cleaner-viewer` | Viewer image (built by `build.sh`). |
+| `viewer.scanIntervalSeconds` | `300` | How often a background registry scan pass starts. |
+| `viewer.scanTimeoutSeconds` | `900` | Hard cap on one scan pass. |
+| `viewer.requestTimeoutSeconds` | `120` | Ceiling on a single registry request — must clear the registry's *worst* response. |
+| `viewer.registryConcurrency` | `16` | Ceiling on total in-flight registry requests. |
 
 See [`values.yaml`](values.yaml) for the full list.
+
+## A failed run fails loudly
+
+`clean.sh` treats a registry error as a hard failure, not as an empty registry. If the catalog
+request fails it logs the HTTP error *and the registry's own error document* and exits non-zero, so
+the Job is marked failed and the viewer's "Last run" tile turns red. A failed `tags/list` warns with
+the response body and skips just that repository.
+
+This matters because the failure mode it replaces was silent: piping `curl` straight into `jq` hid
+the request's exit status, so an unreachable or erroring registry produced `no repositories found;
+nothing to prune` and a **successful** run that deleted nothing. If you see a cleaner Job that
+"succeeds" while the viewer shows plenty of prunable manifests, that is the shape of the bug.
 
 ## "Newest" is by image `created`, not push time
 
