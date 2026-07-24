@@ -29,5 +29,11 @@ spec:
       scopes:
         - "openid"
         - "email"
+      # How long a login lasts. The plugin renews the (short-lived) access token
+      # silently inside this window, so the UI is not bounced to the login page
+      # every few minutes. Keycloak must agree: its SSO Session Idle (default
+      # 30m) and SSO Session Max (default 10h) have to be at least this long,
+      # otherwise Keycloak ends the session first and a re-login is required.
+      sessionDuration: "24h"
       allowedUsers:
         - "oglimmer@gmail.com"

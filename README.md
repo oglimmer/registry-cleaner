@@ -93,6 +93,14 @@ Keep the middleware name in sync with `viewer.ingress.oidcMiddleware` in `values
 (`<namespace>-registry-cleaner-oidc-auth@kubernetescrd`). To expose the UI **without** SSO, set that
 value to `""` (not recommended).
 
+**Session length.** `sessionDuration: "24h"` in the middleware keeps a login valid for a day; the
+plugin renews the short-lived access token in the background, so the UI no longer bounces to the
+login page every few minutes. Keycloak has to allow a window that long — with the defaults (**SSO
+Session Idle 30m**, **SSO Session Max 10h**) Keycloak ends the session first and you are sent back
+to log in regardless of what the middleware says. Raise both in the realm (or per client, via
+Client Session Idle / Max) to at least 24h. This needs the plugin build that supports
+`sessionDuration`; older builds ignore the field and expire with the access token.
+
 ### Build the viewer image
 
 The cleaner CronJob needs no custom image, but the viewer does:
