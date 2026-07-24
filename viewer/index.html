@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>registry-cleaner</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --panel-2: #f0f2f5;
+    --ink: #10151c;
+    --muted: #5b6674;
+    --faint: #8a93a0;
+    --line: #e3e7ec;
+    --accent: #2563eb;
+    --accent-ink: #ffffff;
+    --prune: #d97706;
+    --prune-bg: rgba(217,119,6,.12);
+    --ok: #16a34a;
+    --warn: #d97706;
+    --bad: #dc2626;
+    --run: #6b7280;
+    --shadow: 0 1px 2px rgba(16,21,28,.06), 0 8px 24px -12px rgba(16,21,28,.18);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0e14;
+      --panel: #141922;
+      --panel-2: #1b212c;
+      --ink: #e7ecf3;
+      --muted: #9aa6b5;
+      --faint: #6b7787;
+      --line: #232b38;
+      --accent: #4f8cff;
+      --accent-ink: #06101f;
+      --prune: #f0a52b;
+      --prune-bg: rgba(240,165,43,.14);
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --bad: #f87171;
+      --run: #94a3b8;
+      --shadow: 0 1px 2px rgba(0,0,0,.4), 0 10px 30px -14px rgba(0,0,0,.7);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink); line-height: 1.5;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 15px;
+  }
+  .wrap { max-width: 1120px; margin-inline: auto; padding: clamp(1rem, 3vw, 2rem); }
+
+  /* Header */
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.25rem;
+    justify-content: space-between; margin-bottom: 1.5rem;
+  }
+  .brand { display: flex; align-items: center; gap: .7rem; min-width: 0; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px; flex: none;
+    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #a855f7));
+    display: grid; place-items: center; color: #fff; box-shadow: var(--shadow);
+  }
+  .logo svg { width: 19px; height: 19px; }
+  .brand h1 { margin: 0; font-size: 1.18rem; font-weight: 650; letter-spacing: -.01em; }
+  .brand .sub {
+    margin: 0; font-size: .78rem; color: var(--faint); font-family: var(--mono);
+    max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .actions { display: flex; align-items: center; gap: .75rem; }
+  .refreshed { font-size: .76rem; color: var(--faint); font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: .4rem; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 60%, transparent); }
+  .dot.live { animation: pulse 2s ease-out infinite; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+
+  button {
+    font: inherit; font-weight: 600; font-size: .9rem; cursor: pointer;
+    padding: .55rem 1rem; border-radius: 9px; border: 1px solid transparent;
+    background: var(--accent); color: var(--accent-ink); box-shadow: var(--shadow);
+    display: inline-flex; align-items: center; gap: .5rem; transition: filter .12s, opacity .12s;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.07); }
+  button:disabled { opacity: .55; cursor: default; }
+  button.ghost { background: var(--panel); color: var(--ink); border-color: var(--line); box-shadow: none; }
+
+  /* Stat tiles */
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: .9rem; margin-bottom: 1.25rem; }
+  @media (max-width: 720px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
+  .tile {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 1rem 1.1rem; box-shadow: var(--shadow); position: relative; overflow: hidden;
+  }
+  .tile .k { font-size: .72rem; letter-spacing: .05em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+  .tile .v { font-size: 1.9rem; font-weight: 680; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin-top: .15rem; display: flex; align-items: baseline; gap: .45rem; }
+  .tile .v small { font-size: .82rem; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+  .tile.prune { background: linear-gradient(180deg, var(--prune-bg), transparent), var(--panel); border-color: color-mix(in srgb, var(--prune) 35%, var(--line)); }
+  .tile.prune .v { color: var(--prune); }
+  .tile .foot { font-size: .78rem; color: var(--muted); margin-top: .35rem; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: .35rem; font-size: .74rem; font-weight: 700;
+    padding: .12rem .55rem; border-radius: 999px; letter-spacing: .01em; white-space: nowrap;
+  }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill.succeeded, .pill.done { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .pill.failed, .pill.error { color: var(--bad); background: color-mix(in srgb, var(--bad) 15%, transparent); }
+  .pill.running, .pill.pending { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
+  .pill.disabled, .pill.neutral, .pill.dry { color: var(--muted); background: color-mix(in srgb, var(--muted) 15%, transparent); }
+  .pill.wet { color: var(--bad); background: color-mix(in srgb, var(--bad) 13%, transparent); }
+
+  /* Panel + table */
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; margin-bottom: 1.25rem; }
+  .panel > .head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 1.1rem; border-bottom: 1px solid var(--line); }
+  .panel > .head h2 { margin: 0; font-size: .95rem; font-weight: 650; }
+  .panel > .head .meta { font-size: .78rem; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+  table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+  thead th {
+    text-align: left; font-size: .7rem; letter-spacing: .05em; text-transform: uppercase;
+    color: var(--faint); font-weight: 600; padding: .6rem 1.1rem; position: sticky; top: 0;
+    background: var(--panel-2);
+  }
+  tbody td { padding: .6rem 1.1rem; border-top: 1px solid var(--line); vertical-align: middle; }
+  tbody tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+  .repo { font-family: var(--mono); font-size: .84rem; word-break: break-all; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  th.num { text-align: right; }
+  .ago { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .prune-cell { display: flex; align-items: center; justify-content: flex-end; gap: .55rem; }
+  .prune-n { font-variant-numeric: tabular-nums; font-weight: 650; min-width: 1.5ch; text-align: right; }
+  .prune-n.zero { color: var(--faint); font-weight: 500; }
+  .prune-n.some { color: var(--prune); }
+  .bar { width: 72px; height: 6px; border-radius: 999px; background: var(--panel-2); overflow: hidden; flex: none; }
+  .bar > i { display: block; height: 100%; background: var(--prune); border-radius: 999px; }
+  .chip { font-size: .7rem; color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); padding: .05rem .45rem; border-radius: 6px; white-space: nowrap; }
+
+  /* expand affordance + drill-down */
+  .repo-btn { display: inline-flex; align-items: center; gap: .5rem; background: none; border: 0; padding: 0; margin: 0;
+    font: inherit; color: inherit; cursor: pointer; box-shadow: none; text-align: left; }
+  .repo-btn .tw { transition: transform .15s; color: var(--faint); flex: none; }
+  tr.repo-row.open .repo-btn .tw { transform: rotate(90deg); color: var(--accent); }
+  tr.repo-row.open td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  tr.detail > td { padding: 0; background: var(--panel-2); border-top: 0; }
+  tr.detail:hover > td { background: var(--panel-2); }
+  .detail-wrap { padding: .85rem 1.1rem 1rem 2.7rem; }
+  .detail-head { display: flex; flex-wrap: wrap; gap: .35rem 1rem; align-items: baseline; margin-bottom: .6rem; font-size: .82rem; color: var(--muted); }
+  .detail-head .rk { font-weight: 650; color: var(--ink); }
+  .detail-head .reclaim { color: var(--prune); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .mtable { width: 100%; border-collapse: collapse; font-size: .82rem; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .mtable th { background: transparent; padding: .4rem .7rem; font-size: .64rem; }
+  .mtable td { padding: .45rem .7rem; border-top: 1px solid var(--line); vertical-align: middle; }
+  .mtable tbody tr:first-child td { border-top: 0; }
+  .mtable tbody tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+  .dg { font-family: var(--mono); font-size: .78rem; color: var(--muted); white-space: nowrap; }
+  .taglist { display: flex; flex-wrap: wrap; gap: .3rem; }
+  .tag { font-family: var(--mono); font-size: .72rem; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); padding: .05rem .4rem; border-radius: 5px; }
+  .badge { font-size: .64rem; font-weight: 800; letter-spacing: .04em; padding: .12rem .45rem; border-radius: 5px; text-transform: uppercase; white-space: nowrap; }
+  .badge.keep { color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, transparent); }
+  .badge.prune { color: var(--prune); background: color-mix(in srgb, var(--prune) 16%, transparent); }
+  .march { font-size: .62rem; color: var(--faint); border: 1px solid var(--line); padding: 0 .3rem; border-radius: 4px; margin-left: .4rem; }
+  .detail-loading, .detail-err { font-size: .82rem; color: var(--muted); padding: .3rem 0; }
+  .detail-err { color: var(--bad); }
+  .faint { color: var(--faint); }
+  .empty, .err { padding: 2.5rem 1.1rem; text-align: center; color: var(--muted); font-size: .9rem; }
+  .err { color: var(--bad); }
+  .skel { color: var(--faint); }
+
+  /* Log drawer */
+  details.log { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+  details.log > summary { cursor: pointer; list-style: none; padding: .85rem 1.1rem; display: flex; align-items: center; gap: .6rem; font-weight: 600; font-size: .92rem; }
+  details.log > summary::-webkit-details-marker { display: none; }
+  details.log > summary .caret { transition: transform .15s; color: var(--faint); }
+  details.log[open] > summary .caret { transform: rotate(90deg); }
+  details.log > summary .grow { flex: 1; }
+  .terminal {
+    font-family: var(--mono); font-size: .78rem; line-height: 1.5; background: #0a0d13; color: #cdd6e4;
+    padding: 1rem 1.1rem; white-space: pre-wrap; word-break: break-word; max-height: 55vh; overflow: auto;
+    border-top: 1px solid var(--line);
+  }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%) translateY(1rem);
+    background: var(--ink); color: var(--bg); padding: .7rem 1.1rem; border-radius: 10px; font-size: .88rem;
+    font-weight: 500; box-shadow: var(--shadow); opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; z-index: 20;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>
+        </svg>
+      </span>
+      <div style="min-width:0">
+        <h1>registry-cleaner</h1>
+        <p class="sub" id="regurl">—</p>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="refreshed"><span class="dot" id="livedot"></span><span id="refreshed">loading…</span></span>
+      <button id="run">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+        Run cleanup now
+      </button>
+    </div>
+  </header>
+
+  <section class="tiles" id="tiles" aria-label="Summary">
+    <div class="tile"><div class="k">Repositories</div><div class="v skel" id="t-repos">—</div><div class="foot" id="t-repos-foot"></div></div>
+    <div class="tile"><div class="k">Manifests</div><div class="v skel" id="t-manifests">—</div><div class="foot" id="t-manifests-foot"></div></div>
+    <div class="tile prune"><div class="k">Prunable now</div><div class="v skel" id="t-prunable">—</div><div class="foot" id="t-prunable-foot">all-but-newest</div></div>
+    <div class="tile"><div class="k">Last run</div><div class="v" id="t-last" style="font-size:1.1rem;padding-top:.35rem"><span class="skel">—</span></div><div class="foot" id="t-last-foot"></div></div>
+  </section>
+
+  <div class="panel">
+    <div class="head">
+      <h2>Registry inventory</h2>
+      <span class="meta" id="inv-meta"></span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Repository</th>
+            <th class="num">Tags</th>
+            <th class="num">Manifests</th>
+            <th class="num">Newest image</th>
+            <th class="num">Prunable</th>
+          </tr>
+        </thead>
+        <tbody id="inv-body">
+          <tr><td colspan="5" class="empty skel">Scanning registry…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <details class="log" id="logbox">
+    <summary>
+      <span class="caret" aria-hidden="true">▸</span>
+      <span class="grow">Last run log <span id="log-job" class="sub" style="font-family:var(--mono)"></span></span>
+      <span class="pill neutral" id="log-status" hidden></span>
+    </summary>
+    <pre class="terminal" id="log">no run found yet.</pre>
+  </details>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const REFRESH_MS = 30000;
+let timer = null;
+const expanded = new Set();       // repo names currently drilled into
+const detailCache = new Map();    // repo name -> last /api/repo payload
+
+function relTime(iso) {
+  if (!iso) return "—";
+  const then = new Date(iso).getTime();
+  if (isNaN(then)) return "—";
+  let s = Math.round((Date.now() - then) / 1000);
+  const future = s < 0; s = Math.abs(s);
+  const units = [["y",31536000],["mo",2592000],["d",86400],["h",3600],["m",60],["s",1]];
+  let out = "just now";
+  for (const [u, sec] of units) {
+    if (s >= sec) { out = Math.floor(s / sec) + u + " " + (future ? "from now" : "ago"); break; }
+  }
+  return out;
+}
+function fmt(n) { return (n ?? 0).toLocaleString("en-US"); }
+function pill(cls, text) { return `<span class="pill ${cls}">${text}</span>`; }
+function esc(s) { return (s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function humanSize(b) {
+  if (!b) return "—";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0, n = b;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(1)) + " " + u[i];
+}
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 3800);
+}
+
+function renderTiles(s) {
+  const inv = s.inventory || {};
+  $("regurl").textContent = s.registryURL || "";
+  $("regurl").title = s.registryURL || "";
+
+  const unset = v => (v === undefined || v === null);
+  $("t-repos").textContent = inv.error ? "—" : fmt(inv.repoCount);
+  $("t-repos").classList.remove("skel");
+  $("t-repos-foot").textContent = inv.partial ? "partial scan (timed out)" : `${fmt(inv.tags)} tags`;
+
+  $("t-manifests").textContent = inv.error ? "—" : fmt(inv.manifests);
+  $("t-manifests").classList.remove("skel");
+  $("t-manifests-foot").textContent = inv.error ? "" : "across all repos";
+
+  const p = $("t-prunable");
+  p.innerHTML = inv.error ? "—" : `${fmt(inv.prunable)}<small>manifest${inv.prunable === 1 ? "" : "s"}</small>`;
+  p.classList.remove("skel");
+  $("t-prunable-foot").textContent = inv.error ? "" : `~${humanSize(inv.prunableBytes)} reclaimable (est.)`;
+
+  // Last run tile
+  const lr = s.lastRun || {};
+  const cj = s.cronjob || {};
+  const last = $("t-last");
+  const foot = $("t-last-foot");
+  if (!lr.found) {
+    last.innerHTML = `<span style="color:var(--faint)">never run</span>`;
+    foot.textContent = cj.found ? `next by schedule ${cj.schedule || ""}` : "";
+  } else {
+    const dry = unset(lr.dryRun) ? "" : (lr.dryRun ? pill("dry", "dry-run") : pill("wet", "live"));
+    last.innerHTML = `${pill(lr.status, lr.status)} ${dry}`;
+    const bits = [relTime(lr.started)];
+    if (!unset(lr.deleted)) bits.push(`${fmt(lr.deleted)} deleted`);
+    if (lr.gc) bits.push(`gc ${lr.gc}`);
+    foot.textContent = bits.join(" · ");
+  }
+}
+
+function renderTable(inv) {
+  const body = $("inv-body");
+  const meta = $("inv-meta");
+  if (inv.error) {
+    body.innerHTML = `<tr><td colspan="5" class="err">Could not reach registry: ${esc(inv.error)}</td></tr>`;
+    meta.textContent = "";
+    return;
+  }
+  const repos = inv.repos || [];
+  meta.textContent = `${fmt(repos.length)} repos · scanned in ${(inv.tookMs / 1000).toFixed(1)}s${inv.partial ? " · partial" : ""}`;
+  if (!repos.length) {
+    body.innerHTML = `<tr><td colspan="5" class="empty">Registry is empty — no repositories.</td></tr>`;
+    return;
+  }
+  const maxManifests = Math.max(1, ...repos.map(r => r.manifests || 0));
+  body.innerHTML = repos.map(r => {
+    const pr = r.prunable || 0;
+    const barW = Math.round((pr / maxManifests) * 100);
+    const prCls = pr > 0 ? "some" : "zero";
+    const bar = pr > 0 ? `<span class="bar"><i style="width:${barW}%"></i></span>` : "";
+    const newest = r.warning
+      ? `<span class="chip">${esc(r.warning)}</span>`
+      : `<span class="ago">${r.newest ? relTime(r.newest) : "—"}</span>`;
+    return `<tr class="repo-row" data-repo="${esc(r.name)}">
+      <td><button class="repo-btn" aria-expanded="false"><svg class="tw" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="repo">${esc(r.name)}</span></button></td>
+      <td class="num">${fmt(r.tags)}</td>
+      <td class="num">${fmt(r.manifests)}</td>
+      <td class="num">${newest}</td>
+      <td class="num"><span class="prune-cell">${bar}<span class="prune-n ${prCls}">${pr > 0 ? "−" + fmt(pr) : "0"}</span></span></td>
+    </tr>`;
+  }).join("");
+  reapplyExpanded();
+}
+
+// ---- drill-down ---------------------------------------------------------
+
+function rowFor(name) {
+  return [...$("inv-body").querySelectorAll("tr.repo-row")].find(r => r.dataset.repo === name);
+}
+
+function toggleRepo(name, tr, btn) {
+  if (expanded.has(name)) {
+    expanded.delete(name);
+    tr.classList.remove("open");
+    btn.setAttribute("aria-expanded", "false");
+    const d = tr.nextElementSibling;
+    if (d && d.classList.contains("detail")) d.remove();
+  } else {
+    expanded.add(name);
+    tr.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+    insertDetail(name, tr);
+  }
+}
+
+function insertDetail(name, tr) {
+  let d = tr.nextElementSibling;
+  if (!d || !d.classList.contains("detail")) {
+    d = document.createElement("tr");
+    d.className = "detail";
+    d.innerHTML = `<td colspan="5"><div class="detail-wrap"></div></td>`;
+    tr.after(d);
+  }
+  const wrap = d.querySelector(".detail-wrap");
+  const cached = detailCache.get(name);
+  wrap.innerHTML = cached ? renderDetail(cached) : `<div class="detail-loading">Loading manifests…</div>`;
+  fetchDetail(name); // refresh in the background; updates in place when done
+}
+
+async function fetchDetail(name) {
+  try {
+    const res = await fetch("/api/repo?name=" + encodeURIComponent(name));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    detailCache.set(name, data);
+    paintDetail(name, renderDetail(data));
+  } catch (e) {
+    if (!detailCache.has(name)) paintDetail(name, `<div class="detail-err">Could not load: ${esc(e.message || String(e))}</div>`);
+  }
+}
+
+function paintDetail(name, html) {
+  if (!expanded.has(name)) return;
+  const tr = rowFor(name);
+  const d = tr && tr.nextElementSibling;
+  if (d && d.classList.contains("detail")) d.querySelector(".detail-wrap").innerHTML = html;
+}
+
+function renderDetail(d) {
+  if (d.error) return `<div class="detail-err">Could not load: ${esc(d.error)}</div>`;
+  const ms = d.manifests || [];
+  if (!ms.length) return `<div class="detail-loading">No manifests.</div>`;
+  const head = d.warning
+    ? `<span class="rk">${ms.length} manifests</span><span class="chip">${esc(d.warning)}</span>`
+    : `<span class="rk">${ms.length} manifests</span><span>keeping the newest · <span class="reclaim">−${fmt(d.prunable)} · ~${humanSize(d.prunableBytes)}</span> reclaimable (est.)</span>`;
+  const rows = ms.map(m => {
+    const badge = m.keep ? `<span class="badge keep">keep</span>` : `<span class="badge prune">prune</span>`;
+    const dg = esc(m.digest.replace(/^sha256:/, "").slice(0, 12));
+    const march = m.multiArch ? `<span class="march" title="multi-arch index">multi-arch</span>` : "";
+    const tags = (m.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
+    const created = m.created
+      ? `<span title="${esc(m.created)}">${relTime(m.created)}</span>`
+      : `<span class="faint">no timestamp</span>`;
+    return `<tr>
+      <td>${badge}</td>
+      <td class="dg" title="${esc(m.digest)}">${dg}${march}</td>
+      <td><div class="taglist">${tags || '<span class="faint">untagged</span>'}</div></td>
+      <td>${created}</td>
+      <td class="num">${humanSize(m.size)}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="detail-head">${head}</div>
+    <table class="mtable"><thead><tr><th></th><th>Digest</th><th>Tags</th><th>Built</th><th class="num">Size</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function reapplyExpanded() {
+  expanded.forEach(name => {
+    const tr = rowFor(name);
+    if (!tr) return; // repo no longer present
+    tr.classList.add("open");
+    const btn = tr.querySelector(".repo-btn");
+    if (btn) btn.setAttribute("aria-expanded", "true");
+    insertDetail(name, tr);
+  });
+}
+
+function renderLog(lr) {
+  const job = $("log-job");
+  const st = $("log-status");
+  const log = $("log");
+  if (!lr.found) {
+    job.textContent = "";
+    st.hidden = true;
+    log.textContent = "no run found yet.";
+    return;
+  }
+  job.textContent = "· " + lr.job;
+  st.hidden = false;
+  st.className = "pill " + lr.status;
+  st.textContent = lr.status;
+  const box = $("log");
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.textContent = lr.log || "(no output)";
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function load() {
+  try {
+    const res = await fetch("/api/state", { headers: { "Accept": "application/json" } });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const s = await res.json();
+    renderTiles(s);
+    renderTable(s.inventory || {});
+    renderLog(s.lastRun || {});
+    $("refreshed").textContent = "updated " + new Date().toLocaleTimeString("en-US", { hour12: false });
+    $("livedot").classList.add("live");
+    $("livedot").style.background = "var(--ok)";
+  } catch (e) {
+    $("refreshed").textContent = "refresh failed";
+    $("livedot").classList.remove("live");
+    $("livedot").style.background = "var(--bad)";
+  }
+}
+
+function schedule() {
+  clearTimeout(timer);
+  timer = setTimeout(async () => { await load(); schedule(); }, REFRESH_MS);
+}
+
+$("run").addEventListener("click", async () => {
+  const btn = $("run");
+  btn.disabled = true;
+  const orig = btn.innerHTML;
+  btn.innerHTML = "Starting…";
+  try {
+    const res = await fetch("/run", { method: "POST" });
+    if (!res.ok) throw new Error(await res.text());
+    const j = await res.json();
+    toast("Started " + (j.job || "cleanup") + " — logs will appear shortly.");
+    setTimeout(load, 1500);
+  } catch (e) {
+    toast("Failed to start: " + (e.message || e));
+  } finally {
+    btn.innerHTML = orig;
+    btn.disabled = false;
+  }
+});
+
+$("inv-body").addEventListener("click", e => {
+  const btn = e.target.closest(".repo-btn");
+  if (!btn) return;
+  const tr = btn.closest("tr.repo-row");
+  if (tr) toggleRepo(tr.dataset.repo, tr, btn);
+});
+
+load().then(schedule);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+</script>
+</body>
+</html>

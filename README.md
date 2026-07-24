@@ -52,6 +52,62 @@ kubectl -n container-registry logs -f job/cleaner-manual-1
 helm upgrade cleaner ./registry-cleaner --reuse-values --set dryRun=false
 ```
 
+## Web UI
+
+An optional always-on **viewer** (enabled by default) gives you the key information at a glance
+instead of trawling job logs — served at **https://registry-cleaner.oglimmer.com**:
+
+- **Live registry inventory** — the viewer walks the registry API itself (the same
+  catalog → tags → manifest → image-`created` logic as `clean.sh`) and shows every repository with
+  its tag count, unique-manifest count, newest image, and **how many manifests the next run would
+  prune**. It is an always-on dry-run preview: the "Prunable now" tile is what a real run would
+  delete right now.
+- **Last-run status** — succeeded / failed / running, dry-run vs live, manifests deleted, and GC
+  result, parsed from the latest job. The full log is one collapsible click away, not the whole page.
+- **Run cleanup now** — creates a `Job` from the CronJob (inheriting its `dryRun` setting), exactly
+  like `kubectl create job --from=cronjob/...`.
+
+It is a single static Go binary (embedded page) on a **distroless** image — no kubectl, it talks to
+the Kubernetes API directly with its in-cluster `ServiceAccount` token. That account is scoped to
+read jobs/pods/logs + the CronJob and `create jobs` in the release namespace — it never touches the
+registry pod. Disable the UI entirely with `--set viewer.enabled=false`.
+
+```
+Browser ──(OIDC SSO)──► viewer ──► registry API      (inventory / prune preview)
+                              └──► Kubernetes API     (last-run status + log, "run now")
+```
+
+### SSO (Google via Keycloak)
+
+Access is gated at the Ingress by a **Traefik OIDC middleware** (Keycloak brokering Google login,
+restricted to `allowedUsers`). The middleware holds the OIDC `clientSecret` **inline** (the plugin
+can't read a Kubernetes Secret), so it is applied **out-of-band** and is not part of the chart:
+
+```sh
+cp oidc-middleware.example.yaml oidc-middleware.yaml   # git-ignored
+# fill in clientSecret; adjust host / allowedUsers as needed
+kubectl apply -f oidc-middleware.yaml
+```
+
+Keep the middleware name in sync with `viewer.ingress.oidcMiddleware` in `values.yaml`
+(`<namespace>-registry-cleaner-oidc-auth@kubernetescrd`). To expose the UI **without** SSO, set that
+value to `""` (not recommended).
+
+### Build the viewer image
+
+The cleaner CronJob needs no custom image, but the viewer does:
+
+```sh
+./build.sh   # buildx → registry.oglimmer.com/registry-cleaner-viewer (arm64), --push
+```
+
+Reach it without an Ingress via port-forward:
+
+```sh
+kubectl -n container-registry port-forward svc/cleaner-registry-cleaner-viewer 8080:80
+# open http://localhost:8080
+```
+
 ## Key values
 
 | Value | Default | Description |
@@ -67,6 +123,10 @@ helm upgrade cleaner ./registry-cleaner --reuse-values --set dryRun=false
 | `gc.enabled` | `true` | Run `garbage-collect` after pruning. |
 | `gc.deleteUntagged` | `true` | Pass `-m` so orphaned manifests are collected. |
 | `rbac.create` | `true` | Create Role/RoleBinding for pod get+exec (needed for GC). |
+| `viewer.enabled` | `true` | Deploy the web UI (Deployment + Service + RBAC + Ingress). |
+| `viewer.ingress.host` | `registry-cleaner.oglimmer.com` | Public hostname for the UI. |
+| `viewer.ingress.oidcMiddleware` | `default-registry-cleaner-oidc-auth@kubernetescrd` | Traefik OIDC SSO middleware (out-of-band). `""` = no SSO. |
+| `viewer.image.repository` | `registry.oglimmer.com/registry-cleaner-viewer` | Viewer image (built by `build.sh`). |
 
 See [`values.yaml`](values.yaml) for the full list.
 
@@ -91,11 +151,17 @@ small change to [`scripts/clean.sh`](scripts/clean.sh) — open an issue/ask.
 All the logic is one shell script; the chart is just packaging.
 
 ```
-scripts/clean.sh            <- the program (edit + shellcheck HERE)
-templates/configmap.yaml    <- inlines scripts/clean.sh via {{ .Files.Get }}
-templates/cronjob.yaml      <- runs /bin/sh /scripts/clean.sh on a schedule
-templates/rbac.yaml         <- SA + Role/RoleBinding for the GC exec
-values.yaml                 <- configuration (targets the cluster by default)
+scripts/clean.sh              <- the cleaner program (edit + shellcheck HERE)
+templates/configmap.yaml      <- inlines scripts/clean.sh via {{ .Files.Get }}
+templates/cronjob.yaml        <- runs /bin/sh /scripts/clean.sh on a schedule
+templates/rbac.yaml           <- SA + Role/RoleBinding for the GC exec
+templates/viewer-*.yaml       <- web UI: Deployment, Service, Ingress, RBAC
+viewer/main.go                <- the UI server (registry inventory + kubectl)
+viewer/index.html             <- the UI page (embedded into the Go binary)
+viewer/Dockerfile             <- viewer image = distroless static + the Go binary
+build.sh                      <- buildx → registry-cleaner-viewer (arm64), --push
+oidc-middleware.example.yaml  <- Traefik OIDC SSO middleware (fill in → apply out-of-band)
+values.yaml                   <- configuration (targets the cluster by default)
 ```
 
 `scripts/clean.sh` is the single source of truth. `helm package`/`template`
@@ -112,9 +178,10 @@ helm lint . && helm template cleaner . -n container-registry
   during the mark phase can have its blobs swept. Schedule this during a quiet
   window, or put the registry in read-only mode around the run.
 - Always validate with `dryRun=true` first.
-- `_catalog` and tags-list are paginated; `registry.pageSize` (default 10000)
-  sets `?n=`. If you exceed that, raise it (full Link-header pagination is not
-  implemented).
+- `_catalog` and tags-list are paginated; `registry.pageSize` (default 1000)
+  sets `?n=`. Newer `distribution` versions reject a too-large `n` with `400`
+  (max ~1000), so don't raise it past your registry's cap. Full Link-header
+  pagination is not implemented, so this also bounds how many repos/tags are seen.
 
 ## Uninstall
 

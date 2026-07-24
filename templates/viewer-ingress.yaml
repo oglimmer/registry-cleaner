@@ -1,0 +1,43 @@
+{{- if and .Values.viewer.enabled .Values.viewer.ingress.enabled }}
+# OIDC SSO is enforced by the Traefik middleware referenced below. That Middleware carries the
+# OIDC clientSecret, so it is applied out-of-band (oidc-middleware.example.yaml) and is NOT part of
+# this chart — keeping the chart free of secrets.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "registry-cleaner.fullname" . }}-viewer
+  labels:
+    {{- include "registry-cleaner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: viewer
+  annotations:
+    {{- if .Values.viewer.ingress.clusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ .Values.viewer.ingress.clusterIssuer | quote }}
+    {{- end }}
+    {{- if .Values.viewer.ingress.oidcMiddleware }}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ .Values.viewer.ingress.oidcMiddleware | quote }}
+    {{- end }}
+    {{- with .Values.viewer.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- with .Values.viewer.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.viewer.ingress.tlsSecretName }}
+  tls:
+    - secretName: {{ .Values.viewer.ingress.tlsSecretName | quote }}
+      hosts:
+        - {{ .Values.viewer.ingress.host | quote }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.viewer.ingress.host | quote }}
+      http:
+        paths:
+          - pathType: Prefix
+            path: "/"
+            backend:
+              service:
+                name: {{ include "registry-cleaner.fullname" . }}-viewer
+                port:
+                  number: 80
+{{- end }}

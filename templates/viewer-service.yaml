@@ -1,0 +1,18 @@
+{{- if .Values.viewer.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "registry-cleaner.fullname" . }}-viewer
+  labels:
+    {{- include "registry-cleaner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: viewer
+spec:
+  selector:
+    {{- include "registry-cleaner.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: viewer
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http
+{{- end }}

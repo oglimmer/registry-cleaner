@@ -1,6 +1,8 @@
 # Helm
 *.tgz
 charts/
+# Out-of-band OIDC middleware (carries the clientSecret; apply manually)
+oidc-middleware.yaml
 # Editors / OS
 .DS_Store
 *.swp

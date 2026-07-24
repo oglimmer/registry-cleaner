@@ -39,15 +39,65 @@ registry:
   selector: "app=registry"
   # -- Path to the registry config file INSIDE the registry container.
   configPath: "/etc/distribution/config.yml"
-  # -- Page size for _catalog / tags list requests. Raise if you have more
-  #    than this many repos or tags (the API paginates; see README).
-  pageSize: 10000
+  # -- Page size (?n=) for _catalog / tags list requests. Newer distribution
+  #    versions reject a too-large n with 400 (the max is ~1000), so keep this
+  #    at or below your registry's cap. Full Link-header pagination is not
+  #    implemented, so this also bounds how many repos/tags are seen (see README).
+  pageSize: 1000
 
 gc:
   # -- Run `registry garbage-collect` after pruning to actually free disk.
   enabled: true
   # -- Pass `-m/--delete-untagged` so now-orphaned manifests are collected too.
   deleteUntagged: true
+
+# ── Web UI ───────────────────────────────────────────────────────────────────
+# An always-on viewer showing a live registry inventory (repos, manifest counts,
+# and how many manifests the next run would prune) + the last run's status/log,
+# with a "Run cleanup now" button. Access is gated by OIDC SSO at the Ingress.
+viewer:
+  # -- Deploy the web UI (Deployment + Service + RBAC, and Ingress if enabled).
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: registry.oglimmer.com/registry-cleaner-viewer
+    tag: "latest"
+    pullPolicy: Always
+  # -- Pull secret for the viewer image (its own registry may need auth).
+  imagePullSecrets:
+    - name: oglimmerregistrykey
+  # -- Overall timeout for one registry scan (repos walked in parallel).
+  scanTimeoutSeconds: 25
+  # -- How many repositories to scan concurrently.
+  scanConcurrency: 8
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+  ingress:
+    # -- Expose the viewer over an Ingress. Disable to reach it via port-forward only.
+    enabled: true
+    # -- Public hostname for the UI.
+    host: "registry-cleaner.oglimmer.com"
+    # -- IngressClass (leave empty to use the cluster default).
+    className: ""
+    # -- cert-manager ClusterIssuer for the TLS cert (empty = no cert-manager annotation).
+    clusterIssuer: "oglimmer-com-dns"
+    # -- Secret name TLS is stored in (empty = no TLS block).
+    tlsSecretName: "tls-registry-cleaner-viewer-ingress-dns"
+    # -- Traefik OIDC SSO middleware in <namespace>-<name>@kubernetescrd form. The Middleware holds
+    #    the OIDC clientSecret, so it is applied OUT-OF-BAND and is NOT part of this chart —
+    #    see ../oidc-middleware.example.yaml. Keep this in sync with that Middleware's name.
+    #    The middleware MUST be in the same namespace as the viewer Ingress — Traefik does not allow
+    #    cross-namespace middleware references by default. Since this chart installs into
+    #    container-registry, the default targets that namespace; change both if you install elsewhere.
+    #    Set to "" to expose the UI WITHOUT SSO (not recommended).
+    oidcMiddleware: "container-registry-registry-cleaner-oidc-auth@kubernetescrd"
+    # -- Extra Ingress annotations.
+    annotations: {}
 
 serviceAccount:
   create: true

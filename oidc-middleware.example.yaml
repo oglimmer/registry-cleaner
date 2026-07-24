@@ -1,0 +1,33 @@
+# TEMPLATE — commit this; the filled-in copy (oidc-middleware.yaml) is git-ignored, applied out-of-band.
+#
+# The Traefik OIDC plugin takes its clientSecret INLINE (it cannot reference a Kubernetes Secret),
+# so this Middleware must not be part of the Helm chart or committed with a real secret.
+#
+#   1. cp oidc-middleware.example.yaml oidc-middleware.yaml
+#   2. fill in clientSecret (and adjust clientId/allowedUsers as needed)
+#   3. kubectl apply -f oidc-middleware.yaml
+#
+# The chart's viewer Ingress references this by name via viewer.ingress.oidcMiddleware in values.yaml
+# ("container-registry-registry-cleaner-oidc-auth@kubernetescrd"). Keep the name in sync.
+#
+# NOTE: the middleware MUST live in the SAME namespace as the viewer Ingress — Traefik does not allow
+# cross-namespace middleware references by default. This chart installs into container-registry, so
+# the namespace below matches. If you install the chart elsewhere, change metadata.namespace here and
+# the "<namespace>-registry-cleaner-oidc-auth@kubernetescrd" reference in values.yaml to match.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: registry-cleaner-oidc-auth
+  namespace: container-registry
+spec:
+  plugin:
+    traefikpluginauth:
+      issuerUrl: "https://id.oglimmer.de/realms/oglimmer"
+      clientId: "traefik-auth-test"
+      clientSecret: "REPLACE_WITH_KEYCLOAK_CLIENT_SECRET"
+      redirectUrl: "https://registry-cleaner.oglimmer.com/oauth2/callback"
+      scopes:
+        - "openid"
+        - "email"
+      allowedUsers:
+        - "oglimmer@gmail.com"

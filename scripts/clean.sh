@@ -11,7 +11,7 @@ log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
 : "${REGISTRY_URL:?REGISTRY_URL is required}"
 DRY_RUN="${DRY_RUN:-true}"
-PAGE_SIZE="${PAGE_SIZE:-10000}"
+PAGE_SIZE="${PAGE_SIZE:-1000}"
 INSECURE="${INSECURE:-false}"
 GC_ENABLED="${GC_ENABLED:-false}"
 GC_DELETE_UNTAGGED="${GC_DELETE_UNTAGGED:-true}"
