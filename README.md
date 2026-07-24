@@ -41,16 +41,17 @@ namespace `container-registry`, service `registry-service:5000`), so no
 `--set` for wiring is needed.
 
 ```sh
-# 1. Dry-run first (default): see what WOULD be deleted, delete nothing.
 helm install cleaner ./registry-cleaner --namespace container-registry
 
 # Trigger an immediate run and read the log
 kubectl -n container-registry create job --from=cronjob/cleaner-registry-cleaner cleaner-manual-1
 kubectl -n container-registry logs -f job/cleaner-manual-1
-
-# 2. Happy with the plan? Turn off dry-run.
-helm upgrade cleaner ./registry-cleaner --reuse-values --set dryRun=false
 ```
+
+**The scheduled run is always live** — it deletes. There is no chart-wide `dryRun` value: one used
+to exist and defaulted to `true`, which meant a release could sit for months reporting successful
+runs that reclaimed nothing. Previewing is now a per-run choice, made with the viewer's **Dry run**
+button (or the `yq` recipe `helm install` prints in its notes).
 
 ## Web UI
 
@@ -64,8 +65,12 @@ instead of trawling job logs — served at **https://registry-cleaner.oglimmer.c
   delete right now.
 - **Last-run status** — succeeded / failed / running, dry-run vs live, manifests deleted, and GC
   result, parsed from the latest job. The full log is one collapsible click away, not the whole page.
-- **Run cleanup now** — creates a `Job` from the CronJob (inheriting its `dryRun` setting), exactly
-  like `kubectl create job --from=cronjob/...`.
+- **Dry run** / **Run cleanup** — two separate triggers. Both create a `Job` from the CronJob much
+  like `kubectl create job --from=cronjob/...`, but each overrides `DRY_RUN` in the cloned pod
+  template: **Dry run** logs what it would delete and runs `garbage-collect --dry-run`, **Run
+  cleanup** deletes for real and is behind a confirmation. Runs are labelled
+  `registry-cleaner.oglimmer.com/dry-run`, and the server refuses a second run while one is still
+  active — a live prune racing another run's GC can sweep blobs the first still needs.
 
 It is a single static Go binary (embedded page) on a **distroless** image — no kubectl, it talks to
 the Kubernetes API directly with its in-cluster `ServiceAccount` token. That account is scoped to
@@ -148,7 +153,6 @@ kubectl -n container-registry port-forward svc/cleaner-registry-cleaner-viewer 8
 | Value | Default | Description |
 |-------|---------|-------------|
 | `schedule` | `0 3 * * *` | Cron schedule for the cleanup. |
-| `dryRun` | `true` | Log intended deletions + `garbage-collect --dry-run`; change nothing. |
 | `registry.url` | `http://registry-service.container-registry.svc.cluster.local:5000` | Registry HTTP API base URL. |
 | `registry.namespace` | `container-registry` | Namespace the registry pod runs in (GC exec + RBAC). |
 | `registry.selector` | `app=registry` | Label selector for the registry pod. |
@@ -228,7 +232,8 @@ helm lint . && helm template cleaner . -n container-registry
 - **Run GC only while the registry is not accepting writes.** A push that lands
   during the mark phase can have its blobs swept. Schedule this during a quiet
   window, or put the registry in read-only mode around the run.
-- Always validate with `dryRun=true` first.
+- Validate with the viewer's **Dry run** button before the first live run, and after any change to
+  the keep/prune logic.
 - `_catalog` and tags-list are paginated; `registry.pageSize` (default 1000)
   sets `?n=`. Newer `distribution` versions reject a too-large `n` with `400`
   (max ~1000), so don't raise it past your registry's cap. Full Link-header

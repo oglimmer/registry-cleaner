@@ -1,5 +1,6 @@
 {{- if .Values.viewer.enabled }}
-# Viewer: read jobs/pods/logs and the CronJob, and create Jobs for "Run cleanup now".
+# Viewer: read jobs/pods/logs and the CronJob, and create Jobs for the
+# "Dry run" / "Run cleanup" buttons.
 # Scoped to the release namespace — it never touches the registry pod (that is the CronJob's job).
 apiVersion: v1
 kind: ServiceAccount

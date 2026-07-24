@@ -4,7 +4,7 @@
 //	GET  /api/state   JSON: registry inventory snapshot + last run + CronJob config
 //	GET  /api/repo    JSON: one repo's manifests (drill-down)
 //	POST /api/rescan  kick the background scanner now
-//	POST /run         create a Job from the cleaner CronJob ("Run cleanup now")
+//	POST /run?dryRun= create a Job from the cleaner CronJob (preview or live)
 //	GET  /healthz
 //
 // The inventory is computed by walking the registry HTTP API exactly the way
@@ -27,6 +27,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -46,6 +47,10 @@ import (
 
 //go:embed index.html
 var indexHTML []byte
+
+// dryRunLabel records on a manually-created Job whether it was a preview, so a
+// run can be labelled correctly before its pod has logged anything.
+const dryRunLabel = "registry-cleaner.oglimmer.com/dry-run"
 
 var (
 	registryURL  = strings.TrimRight(envOr("REGISTRY_URL", "http://localhost:5000"), "/")
@@ -704,23 +709,26 @@ type lastRun struct {
 	Job     string `json:"job"`
 	Status  string `json:"status"`  // running | succeeded | failed | pending
 	Started string `json:"started"` // RFC3339
-	DryRun  *bool  `json:"dryRun"`  // parsed from the log, nil if unknown
+	DryRun  *bool  `json:"dryRun"`  // from the Job label, then the log; nil if unknown
 	Deleted *int   `json:"deleted"` // manifests deleted, nil if unknown
 	GC      string `json:"gc"`      // done | disabled | pending | error | ""
 	Log     string `json:"log"`
 }
 
 // latestJob returns the newest Job whose name starts with the CronJob name.
-func latestJob() (name, status, started string) {
+// dryRun is nil unless the Job carries the viewer's dry-run label — scheduled
+// runs do not, and are always live.
+func latestJob() (name, status, started string, dryRun *bool) {
 	b, code, err := k8sDo(http.MethodGet, "/apis/batch/v1/namespaces/"+namespace+"/jobs", nil)
 	if err != nil || code != http.StatusOK {
-		return "", "", ""
+		return "", "", "", nil
 	}
 	var list struct {
 		Items []struct {
 			Metadata struct {
-				Name              string    `json:"name"`
-				CreationTimestamp time.Time `json:"creationTimestamp"`
+				Name              string            `json:"name"`
+				CreationTimestamp time.Time         `json:"creationTimestamp"`
+				Labels            map[string]string `json:"labels"`
 			} `json:"metadata"`
 			Status struct {
 				Active    int        `json:"active"`
@@ -731,7 +739,7 @@ func latestJob() (name, status, started string) {
 		} `json:"items"`
 	}
 	if json.Unmarshal(b, &list) != nil {
-		return "", "", ""
+		return "", "", "", nil
 	}
 	newest := -1
 	for i, it := range list.Items {
@@ -743,7 +751,7 @@ func latestJob() (name, status, started string) {
 		}
 	}
 	if newest == -1 {
-		return "", "", ""
+		return "", "", "", nil
 	}
 	j := list.Items[newest]
 	switch {
@@ -761,7 +769,11 @@ func latestJob() (name, status, started string) {
 	} else {
 		started = j.Metadata.CreationTimestamp.UTC().Format(time.RFC3339)
 	}
-	return j.Metadata.Name, status, started
+	if v, ok := j.Metadata.Labels[dryRunLabel]; ok {
+		b := v == "true"
+		dryRun = &b
+	}
+	return j.Metadata.Name, status, started, dryRun
 }
 
 // podForJob returns the newest pod created by the given Job.
@@ -812,11 +824,11 @@ var (
 )
 
 func lastRunState() lastRun {
-	name, status, started := latestJob()
+	name, status, started, dryRun := latestJob()
 	if name == "" {
 		return lastRun{Found: false}
 	}
-	lr := lastRun{Found: true, Job: name, Status: status, Started: started}
+	lr := lastRun{Found: true, Job: name, Status: status, Started: started, DryRun: dryRun}
 
 	pod := podForJob(name)
 	var logs string
@@ -909,7 +921,9 @@ func cronjobInfo() cronjobState {
 	if cj.Status.LastScheduleTime != nil {
 		st.LastSchedule = cj.Status.LastScheduleTime.UTC().Format(time.RFC3339)
 	}
-	// Surface the configured dry-run from the CronJob's DRY_RUN env.
+	// Surface the CronJob's DRY_RUN env. The chart now pins it to "false", so
+	// this should always be false — the UI warns if it is not, which catches a
+	// stale release still deployed in the old chart-wide dry-run mode.
 	var full struct {
 		Spec struct {
 			JobTemplate struct {
@@ -941,17 +955,82 @@ func cronjobInfo() cronjobState {
 	return st
 }
 
+// withDryRun returns a copy of a jobTemplate spec with DRY_RUN forced to the
+// given value on every container.
+//
+// The CronJob itself is always live, so this is the only thing standing between
+// the viewer's "Dry run" button and a real deletion — it rewrites rather than
+// appends, because a duplicate env name would leave the container's original
+// value winning.
+func withDryRun(specJSON json.RawMessage, dryRun bool) (json.RawMessage, error) {
+	var spec map[string]any
+	if err := json.Unmarshal(specJSON, &spec); err != nil {
+		return nil, fmt.Errorf("parse jobTemplate spec: %w", err)
+	}
+	tmpl, _ := spec["template"].(map[string]any)
+	if tmpl == nil {
+		return nil, errors.New("jobTemplate has no pod template")
+	}
+	podSpec, _ := tmpl["spec"].(map[string]any)
+	if podSpec == nil {
+		return nil, errors.New("pod template has no spec")
+	}
+	containers, _ := podSpec["containers"].([]any)
+	if len(containers) == 0 {
+		return nil, errors.New("pod template has no containers")
+	}
+
+	want := strconv.FormatBool(dryRun)
+	for _, c := range containers {
+		cm, _ := c.(map[string]any)
+		if cm == nil {
+			return nil, errors.New("malformed container in pod template")
+		}
+		env, _ := cm["env"].([]any)
+		found := false
+		for _, e := range env {
+			em, _ := e.(map[string]any)
+			if em == nil || em["name"] != "DRY_RUN" {
+				continue
+			}
+			// A leftover valueFrom would take precedence over value and
+			// silently undo the override, so drop it.
+			delete(em, "valueFrom")
+			em["value"] = want
+			found = true
+		}
+		if !found {
+			env = append(env, map[string]any{"name": "DRY_RUN", "value": want})
+		}
+		cm["env"] = env
+	}
+	return json.Marshal(spec)
+}
+
 // createManualJob clones the CronJob's jobTemplate into a one-off Job, the same
-// way `kubectl create job --from=cronjob/...` does.
-func createManualJob() (string, error) {
+// way `kubectl create job --from=cronjob/...` does, with DRY_RUN set to the
+// mode the caller asked for.
+func createManualJob(dryRun bool) (string, error) {
 	cj, err := getCronjob()
 	if err != nil {
 		return "", fmt.Errorf("read cronjob: %w", err)
 	}
-	name := cronjobName + "-manual-" + time.Now().UTC().Format("20060102-150405")
+	jobSpec, err := withDryRun(cj.Spec.JobTemplate.Spec, dryRun)
+	if err != nil {
+		return "", err
+	}
+	kind := "manual"
+	if dryRun {
+		kind = "manual-dry"
+	}
+	name := cronjobName + "-" + kind + "-" + time.Now().UTC().Format("20060102-150405")
 	meta := map[string]any{
 		"name":        name,
 		"annotations": map[string]string{"cronjob.kubernetes.io/instantiate": "manual"},
+		// The mode is also in the pod's first log line, but that only exists
+		// once the pod runs. The label lets the UI label a run correctly from
+		// the moment it is created.
+		"labels": map[string]string{dryRunLabel: strconv.FormatBool(dryRun)},
 	}
 	if cj.Metadata.UID != "" {
 		meta["ownerReferences"] = []map[string]any{{
@@ -963,7 +1042,7 @@ func createManualJob() (string, error) {
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
 		"metadata":   meta,
-		"spec":       cj.Spec.JobTemplate.Spec,
+		"spec":       jobSpec,
 	})
 	if err != nil {
 		return "", err
@@ -1046,13 +1125,36 @@ func handleRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	name, err := createManualJob()
-	if err != nil {
-		http.Error(w, "failed to start cleanup: "+err.Error(), http.StatusInternalServerError)
+	// Required, with no default: the two modes differ by whether images are
+	// permanently deleted, so a caller that omits the parameter gets an error
+	// rather than whichever behaviour we happened to pick.
+	var dryRun bool
+	switch r.URL.Query().Get("dryRun") {
+	case "true":
+		dryRun = true
+	case "false":
+		dryRun = false
+	default:
+		http.Error(w, "dryRun query parameter is required and must be 'true' or 'false'",
+			http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	writeJSON(w, map[string]string{"job": name})
+	// With two buttons, overlapping runs are easy to start by accident, and a
+	// live prune deleting manifests while another run's garbage-collect is
+	// walking the same blobs can drop data the first run still needs. Refuse
+	// instead of letting them interleave.
+	if _, status, _, _ := latestJob(); status == "running" {
+		http.Error(w, "a cleanup run is already in progress", http.StatusConflict)
+		return
+	}
+	name, err := createManualJob(dryRun)
+	if err != nil {
+		// No "failed to start" prefix — the UI adds its own, and the body is
+		// shown to the user verbatim.
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"job": name, "dryRun": dryRun})
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {

@@ -16,8 +16,11 @@ image:
   tag: "1.31.1"
   pullPolicy: IfNotPresent
 
-# -- When true, log every intended deletion / GC but change nothing. START HERE.
-dryRun: true
+# NOTE: there is deliberately no `dryRun` value. The CronJob always runs live;
+# previewing is done on demand from the viewer's "Dry run" button, which clones
+# the CronJob's jobTemplate with DRY_RUN=true. A chart-wide flag meant a release
+# could sit in dry-run indefinitely, reporting successful runs that deleted
+# nothing — which is exactly what happened before this was removed.
 
 registry:
   # -- Base URL of the registry HTTP API reachable from this job.
@@ -54,7 +57,9 @@ gc:
 # ── Web UI ───────────────────────────────────────────────────────────────────
 # An always-on viewer showing a live registry inventory (repos, manifest counts,
 # and how many manifests the next run would prune) + the last run's status/log,
-# with a "Run cleanup now" button. Access is gated by OIDC SSO at the Ingress.
+# with "Dry run" (preview) and "Run cleanup" (live) buttons — each starts a Job
+# from the CronJob with DRY_RUN set accordingly, since the CronJob itself is
+# always live. Access is gated by OIDC SSO at the Ingress.
 viewer:
   # -- Deploy the web UI (Deployment + Service + RBAC, and Ingress if enabled).
   enabled: true

@@ -71,7 +71,8 @@
     margin: 0; font-size: .78rem; color: var(--faint); font-family: var(--mono);
     max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .actions { display: flex; align-items: center; gap: .75rem; }
+  /* Three buttons plus the refresh indicator overflow a narrow header. */
+  .actions { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; justify-content: flex-end; }
   .refreshed { font-size: .76rem; color: var(--faint); font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: .4rem; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 60%, transparent); }
   .dot.live { animation: pulse 2s ease-out infinite; }
@@ -86,6 +87,8 @@
   button:hover:not(:disabled) { filter: brightness(1.07); }
   button:disabled { opacity: .55; cursor: default; }
   button.ghost { background: var(--panel); color: var(--ink); border-color: var(--line); box-shadow: none; }
+  /* The live run deletes images for real — it should not look like the others. */
+  button.danger { background: var(--bad); color: #fff; }
 
   /* Stat tiles */
   .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: .9rem; margin-bottom: 1.25rem; }
@@ -222,9 +225,13 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
         Rescan
       </button>
-      <button id="run">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-        Run cleanup now
+      <button id="dryrun" class="ghost" title="Preview what a cleanup would delete — changes nothing">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        Dry run
+      </button>
+      <button id="run" class="danger" title="Permanently delete all-but-newest manifests and reclaim disk">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+        Run cleanup
       </button>
     </div>
   </header>
@@ -285,6 +292,12 @@ let stopped = false;              // set once the session has expired
 const expanded = new Set();       // repo names currently drilled into
 const detailCache = new Map();    // repo name -> last /api/repo payload
 
+// Kept from the last /api/state so the run buttons can name a real number in
+// the confirmation, and so neither trigger can start a second overlapping run.
+let lastPrunable = 0;
+let runActive = false;
+const RUN_BUTTONS = ["dryrun", "run"];
+
 // The Ingress OIDC middleware answers an expired session with a 302 to the
 // identity provider. With the default redirect mode fetch() follows that
 // cross-origin and the browser blocks it, surfacing as a bare "NetworkError"
@@ -298,7 +311,13 @@ async function apiFetch(path, opts = {}) {
   const res = await fetch(path, { redirect: "manual", ...opts });
   if (res.type === "opaqueredirect" || res.status === 0) throw new AuthExpired();
   if (res.status === 401 || res.status === 403) throw new AuthExpired();
-  if (!res.ok) throw new Error("HTTP " + res.status + " " + res.statusText);
+  // Prefer the handler's own message ("a cleanup run is already in progress")
+  // over a bare status line — these errors are shown verbatim in a toast.
+  if (!res.ok) {
+    let detail = "";
+    try { detail = (await res.text()).trim(); } catch (_) { /* body already gone */ }
+    throw new Error(detail || ("HTTP " + res.status + " " + res.statusText));
+  }
   return res;
 }
 
@@ -386,6 +405,21 @@ function renderTiles(s) {
     if (!unset(lr.deleted)) bits.push(`${fmt(lr.deleted)} deleted`);
     if (lr.gc) bits.push(`gc ${lr.gc}`);
     foot.textContent = bits.join(" · ");
+  }
+
+  lastPrunable = inv.error ? 0 : (inv.prunable || 0);
+  runActive = lr.found && lr.status === "running";
+  syncRunButtons();
+}
+
+// Both triggers are held down while any run is in flight — the server refuses
+// an overlapping run anyway, this just makes that visible before the click.
+function syncRunButtons() {
+  for (const id of RUN_BUTTONS) {
+    const b = $(id);
+    if (b.dataset.busy) continue;   // mid-request; its own handler restores it
+    b.disabled = runActive;
+    b.title = runActive ? "A cleanup run is already in progress" : b.dataset.title;
   }
 }
 
@@ -571,6 +605,13 @@ async function load() {
     renderTable(s.inventory || {});
     renderLog(s.lastRun || {});
     $("banner").classList.remove("show");
+    // The chart pins the CronJob live. If it is not, the release predates that
+    // and every scheduled run is silently deleting nothing — say so, because a
+    // dry run still reports "succeeded" and looks like it worked.
+    if (s.cronjob && s.cronjob.dryRun === true) {
+      showBanner("<strong>Scheduled runs are in dry-run mode.</strong> This CronJob still has <code>DRY_RUN=true</code>, so it reports success but deletes nothing. Upgrade the release to pin it live.",
+                 "Dismiss", () => $("banner").classList.remove("show"));
+    }
     $("refreshed").textContent = "updated " + new Date().toLocaleTimeString("en-US", { hour12: false });
     $("livedot").classList.add("live");
     $("livedot").style.background = "var(--ok)";
@@ -589,24 +630,41 @@ function schedule() {
   timer = setTimeout(async () => { await load(); schedule(); }, REFRESH_MS);
 }
 
-$("run").addEventListener("click", async () => {
-  const btn = $("run");
-  btn.disabled = true;
+function liveRunWarning() {
+  const n = lastPrunable;
+  const what = n > 0 ? `${fmt(n)} manifest${n === 1 ? "" : "s"}` : "every all-but-newest manifest";
+  return `Delete ${what} and run garbage-collect?\n\n`
+       + `This permanently removes image manifests and their blobs from the registry. `
+       + `Only the newest manifest in each repository is kept.\n\nThis cannot be undone.`;
+}
+
+async function startRun(dryRun) {
+  // The preview changes nothing, so only the live run has to be confirmed.
+  if (!dryRun && !confirm(liveRunWarning())) return;
+  const btn = dryRun ? $("dryrun") : $("run");
   const orig = btn.innerHTML;
+  btn.dataset.busy = "1";
+  for (const id of RUN_BUTTONS) $(id).disabled = true;
   btn.innerHTML = "Starting…";
   try {
-    const res = await apiFetch("/run", { method: "POST" });
+    const res = await apiFetch("/run?dryRun=" + dryRun, { method: "POST" });
     const j = await res.json();
-    toast("Started " + (j.job || "cleanup") + " — logs will appear shortly.");
+    toast(`${dryRun ? "Dry run" : "Live cleanup"} started: ${j.job || "job"} — logs will appear shortly.`);
+    runActive = true;   // hold both buttons until the next load() confirms it
     setTimeout(load, 1500);
   } catch (e) {
     if (e instanceof AuthExpired) sessionExpired();
     else toast("Failed to start: " + (e.message || e));
   } finally {
     btn.innerHTML = orig;
-    btn.disabled = false;
+    delete btn.dataset.busy;
+    syncRunButtons();
   }
-});
+}
+
+for (const id of RUN_BUTTONS) $(id).dataset.title = $(id).title;
+$("dryrun").addEventListener("click", () => startRun(true));
+$("run").addEventListener("click", () => startRun(false));
 
 $("rescan").addEventListener("click", async () => {
   const btn = $("rescan");

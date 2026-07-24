@@ -54,7 +54,11 @@ spec:
                 - name: REGISTRY_URL
                   value: {{ .Values.registry.url | quote }}
                 - name: DRY_RUN
-                  value: {{ .Values.dryRun | quote }}
+                  # The scheduled run is always live — a cron that only ever
+                  # logs what it would do reclaims no disk. A preview is an
+                  # explicit choice, made from the viewer's "Dry run" button,
+                  # which overrides this env when it clones the jobTemplate.
+                  value: "false"
                 - name: INSECURE
                   value: {{ .Values.registry.insecure | quote }}
                 - name: PAGE_SIZE

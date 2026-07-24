@@ -2,15 +2,22 @@ registry-cleaner installed as CronJob "{{ include "registry-cleaner.fullname" . 
 
   Schedule : {{ .Values.schedule }}
   Registry : {{ .Values.registry.url }}
-  Dry-run  : {{ .Values.dryRun }}
   GC       : {{ .Values.gc.enabled }} (exec into ns/{{ .Values.registry.namespace }}, selector {{ .Values.registry.selector }})
 
-{{ if .Values.dryRun }}⚠️  DRY-RUN is ON — nothing will be deleted. Review a run, then set --set dryRun=false.
-{{ else }}🔴 DRY-RUN is OFF — this WILL delete all-but-newest manifests and reclaim disk.
-{{ end }}
-Trigger a run now instead of waiting for the schedule:
+🔴 The scheduled run is LIVE — it WILL delete all-but-newest manifests and reclaim disk.
+   There is no chart-wide dry-run flag. To preview instead, use the viewer's
+   "Dry run" button{{ if not .Values.viewer.enabled }} (viewer.enabled=false, so it is not deployed){{ end }}, or trigger one by hand:
 
+  # live run
   kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "registry-cleaner.fullname" . }} cleaner-manual-1
+
+  # preview run — DRY_RUN has to be overridden before the Job is created,
+  # because a Job's pod template is immutable once it exists.
+  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "registry-cleaner.fullname" . }} cleaner-preview-1 \
+    --dry-run=client -o yaml \
+    | yq '(.spec.template.spec.containers[].env[] | select(.name == "DRY_RUN")).value = "true"' \
+    | kubectl -n {{ .Release.Namespace }} apply -f -
+
   kubectl -n {{ .Release.Namespace }} logs -f job/cleaner-manual-1
 
 ⚠️  Run garbage-collect only while the registry is not accepting writes
