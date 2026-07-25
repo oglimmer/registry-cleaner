@@ -110,8 +110,8 @@ instead of trawling job logs — served at **https://registry-cleaner.oglimmer.c
 
 It is a single static Go binary (embedded page) on a **distroless** image — no kubectl, it talks to
 the Kubernetes API directly with its in-cluster `ServiceAccount` token. That account is scoped to
-read jobs/pods/logs + the CronJob, `create jobs`, and `get`/`update` the policy ConfigMap (only that
-one) in the release namespace — it never touches the registry pod. Disable the UI entirely with
+read jobs/pods/logs + the CronJob, `create jobs`, and `get`/`update`/`patch` the policy ConfigMap
+(only that one) in the release namespace — it never touches the registry pod. Disable the UI entirely with
 `--set viewer.enabled=false`.
 
 ### How the scan works
@@ -198,6 +198,9 @@ kubectl -n container-registry port-forward svc/cleaner-registry-cleaner-viewer 8
 | `registry.auth.existingSecret` | `""` | Secret with `username`/`password` keys for basic auth. |
 | `gc.enabled` | `true` | Run `garbage-collect` after pruning. |
 | `gc.deleteUntagged` | `true` | Pass `-m` so orphaned manifests are collected. |
+| `retention.keepUnnamed` | `1` | Keep the newest N **unnamed** (ephemeral) manifests per repo. Seeds the policy ConfigMap; edit live in the viewer thereafter. |
+| `retention.keepNamed` | `10` | Keep the newest N **named** (release) manifests per repo. Inert while `namedTagPatterns` is empty. |
+| `retention.namedTagPatterns` | `""` | Comma-separated globs marking a tag as named (e.g. `latest, v*`). Empty ⇒ every manifest is unnamed. See [Retention policy](#retention-policy). |
 | `rbac.create` | `true` | Create Role/RoleBinding for pod get+exec (needed for GC). |
 | `viewer.enabled` | `true` | Deploy the web UI (Deployment + Service + RBAC + Ingress). |
 | `viewer.ingress.host` | `registry-cleaner.oglimmer.com` | Public hostname for the UI. |
@@ -250,7 +253,7 @@ templates/policy-configmap.yaml <- retention policy (viewer-editable; upgrade-sa
 templates/cronjob.yaml        <- runs /bin/sh /scripts/clean.sh on a schedule
 templates/rbac.yaml           <- SA + Role/RoleBinding for the GC exec
 templates/viewer-*.yaml       <- web UI: Deployment, Service, Ingress, RBAC
-viewer/main.go                <- the UI server (registry inventory + kubectl)
+viewer/main.go                <- the UI server (registry inventory + Kubernetes API)
 viewer/index.html             <- the UI page (embedded into the Go binary)
 viewer/Dockerfile             <- viewer image = distroless static + the Go binary
 build.sh                      <- buildx → registry-cleaner-viewer (arm64), --push
@@ -281,5 +284,12 @@ helm lint . && helm template cleaner . -n container-registry
 ## Uninstall
 
 ```sh
-helm uninstall cleaner -n registry
+helm uninstall cleaner -n container-registry
+```
+
+The retention-policy ConfigMap (`<release>-policy`) carries `helm.sh/resource-policy: keep`, so it
+**survives uninstall** — a reinstall keeps your saved policy. Delete it by hand for a clean removal:
+
+```sh
+kubectl delete configmap -n container-registry cleaner-registry-cleaner-policy
 ```
