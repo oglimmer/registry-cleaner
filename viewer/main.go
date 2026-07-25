@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -60,6 +61,11 @@ var (
 	pageSize     = envOr("PAGE_SIZE", "1000")
 	namespace    = envOr("NAMESPACE", "default")
 	cronjobName  = envOr("CRONJOB_NAME", "registry-cleaner")
+
+	// ConfigMap holding the runtime-editable retention policy. It is the same
+	// ConfigMap the cleaner Job reads via envFrom, so what the UI saves here is
+	// exactly what the next run enforces.
+	policyConfigMap = envOr("POLICY_CONFIGMAP", cronjobName+"-policy")
 
 	// Scanner tuning. A registry on slow storage answers a single request in
 	// seconds, so a full walk takes minutes — far longer than a browser will
@@ -96,6 +102,204 @@ func atoiOr(key string, def int) int {
 		return v
 	}
 	return def
+}
+
+// ---- retention policy ---------------------------------------------------
+//
+// The policy is stored in a ConfigMap (policyConfigMap) that the cleaner Job
+// also consumes via envFrom, so the viewer's preview and a real run always
+// enforce the same rules. A manifest is "named" if any of its tags matches one
+// of NamedPatterns (comma-separated shell globs); the two keep counts apply to
+// the named and unnamed classes independently. Empty NamedPatterns means every
+// manifest is unnamed, so KeepUnnamed=1 reproduces the legacy keep-newest rule.
+
+type policy struct {
+	KeepNamed     int    `json:"keepNamed"`
+	KeepUnnamed   int    `json:"keepUnnamed"`
+	NamedPatterns string `json:"namedPatterns"` // comma-separated globs
+}
+
+var (
+	policyMu  sync.RWMutex
+	curPolicy = defaultPolicy()
+)
+
+// defaultPolicy seeds from env (set by the chart) and is the fallback whenever
+// the ConfigMap cannot be read — e.g. running outside a cluster.
+func defaultPolicy() policy {
+	return policy{
+		KeepNamed:     atoiOr("KEEP_NAMED", 10),
+		KeepUnnamed:   atoiOr("KEEP_UNNAMED", 1),
+		NamedPatterns: os.Getenv("NAMED_TAG_PATTERNS"),
+	}
+}
+
+func getPolicy() policy {
+	policyMu.RLock()
+	defer policyMu.RUnlock()
+	return curPolicy
+}
+
+func setPolicy(p policy) {
+	policyMu.Lock()
+	curPolicy = p
+	policyMu.Unlock()
+}
+
+// parseKeep reads a keep-count from the ConfigMap, allowing 0 (prune the whole
+// class) but never a negative or non-numeric value, which falls back to def.
+func parseKeep(s string, def int) int {
+	if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && v >= 0 {
+		return v
+	}
+	return def
+}
+
+// loadPolicyFromCluster reads the policy ConfigMap. Missing keys keep their
+// env-seeded defaults, so a partially-populated ConfigMap still works.
+func loadPolicyFromCluster() (policy, bool) {
+	if !inCluster() || policyConfigMap == "" {
+		return policy{}, false
+	}
+	b, code, err := k8sDo(http.MethodGet, "/api/v1/namespaces/"+namespace+"/configmaps/"+policyConfigMap, nil)
+	if err != nil || code != http.StatusOK {
+		return policy{}, false
+	}
+	var cm struct {
+		Data map[string]string `json:"data"`
+	}
+	if json.Unmarshal(b, &cm) != nil {
+		return policy{}, false
+	}
+	p := defaultPolicy()
+	if v, ok := cm.Data["KEEP_NAMED"]; ok {
+		p.KeepNamed = parseKeep(v, p.KeepNamed)
+	}
+	if v, ok := cm.Data["KEEP_UNNAMED"]; ok {
+		p.KeepUnnamed = parseKeep(v, p.KeepUnnamed)
+	}
+	if v, ok := cm.Data["NAMED_TAG_PATTERNS"]; ok {
+		p.NamedPatterns = v
+	}
+	return p, true
+}
+
+// refreshPolicy pulls the latest stored policy into curPolicy. Called before
+// each scan pass so the preview reflects edits made since the last one.
+func refreshPolicy() {
+	if p, ok := loadPolicyFromCluster(); ok {
+		setPolicy(p)
+	}
+}
+
+// savePolicy writes the policy back to the ConfigMap with a merge patch, so only
+// our three keys are touched and anything else in the ConfigMap is left alone.
+func savePolicy(p policy) error {
+	if !inCluster() || policyConfigMap == "" {
+		return errors.New("policy storage unavailable: viewer is not running in a cluster")
+	}
+	patch, err := json.Marshal(map[string]any{
+		"data": map[string]string{
+			"KEEP_NAMED":         strconv.Itoa(p.KeepNamed),
+			"KEEP_UNNAMED":       strconv.Itoa(p.KeepUnnamed),
+			"NAMED_TAG_PATTERNS": p.NamedPatterns,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	b, code, err := k8sDoCT(http.MethodPatch,
+		"/api/v1/namespaces/"+namespace+"/configmaps/"+policyConfigMap,
+		patch, "application/merge-patch+json")
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// namedPatternList splits and trims the comma-separated pattern string.
+func namedPatternList(patterns string) []string {
+	var out []string
+	for _, p := range strings.Split(patterns, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// tagIsNamed reports whether tag matches any glob in patterns. path.Match
+// implements the same *, ?, [..] globbing sh's `case` uses, so the viewer and
+// clean.sh classify tags identically.
+func tagIsNamed(tag, patterns string) bool {
+	for _, p := range namedPatternList(patterns) {
+		if ok, err := path.Match(p, tag); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+// manifestIsNamed is true if any of a manifest's tags is named.
+func manifestIsNamed(tags []string, patterns string) bool {
+	for _, t := range tags {
+		if tagIsNamed(t, patterns) {
+			return true
+		}
+	}
+	return false
+}
+
+// mf is one manifest reduced to what retention needs: its digest and creation
+// time (has=false when the registry gave no usable timestamp).
+type mf struct {
+	digest  string
+	created time.Time
+	has     bool
+}
+
+// selectKeep returns the set of digests to keep from one class, keeping the
+// newest `keep`. It mirrors class_prune in clean.sh: when the class has more
+// than `keep` manifests but none has a timestamp, it keeps them all (skipped)
+// rather than guess which is newest. keep==0 prunes the whole class outright.
+func selectKeep(items []mf, keep int) (kept map[string]bool, skipped bool) {
+	kept = make(map[string]bool, len(items))
+	if len(items) <= keep {
+		for _, it := range items {
+			kept[it.digest] = true
+		}
+		return kept, false
+	}
+	if keep > 0 {
+		anyTime := false
+		for _, it := range items {
+			if it.has {
+				anyTime = true
+				break
+			}
+		}
+		if !anyTime {
+			for _, it := range items {
+				kept[it.digest] = true
+			}
+			return kept, true
+		}
+	}
+	// Newest first: timestamped manifests ahead of untimestamped ones, then by
+	// created descending — the same order clean.sh's `sort -k2 -r` produces.
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].has != items[j].has {
+			return items[i].has
+		}
+		return items[i].created.After(items[j].created)
+	})
+	for i := 0; i < keep && i < len(items); i++ {
+		kept[items[i].digest] = true
+	}
+	return kept, false
 }
 
 // The four manifest media types the registry may answer with.
@@ -378,7 +582,8 @@ type manifestDetail struct {
 	Created   string   `json:"created"` // RFC3339, or ""
 	Size      int64    `json:"size"`
 	MultiArch bool     `json:"multiArch"`
-	Keep      bool     `json:"keep"` // the one the next run keeps
+	Named     bool     `json:"named"` // carries a tag matching the named patterns
+	Keep      bool     `json:"keep"`  // kept by the next run under the current policy
 }
 
 type repoDetail struct {
@@ -434,11 +639,13 @@ func scanRepoFull(ctx context.Context, repo string) (repoDetail, repoInfo) {
 	parallelFor(ctx, len(order), tagWorkers, func(i int) {
 		got[i] = inspectCached(ctx, repo, order[i])
 	})
+	pol := getPolicy()
 	facts := make(map[string]manifestFacts, len(order))
 	for i, dg := range order {
 		facts[dg] = got[i]
 		byDigest[dg].Size = got[i].Size
 		byDigest[dg].MultiArch = got[i].MultiArch
+		byDigest[dg].Named = manifestIsNamed(byDigest[dg].Tags, pol.NamedPatterns)
 		if got[i].HasTime {
 			byDigest[dg].Created = got[i].Created.UTC().Format(time.RFC3339)
 		}
@@ -446,30 +653,43 @@ func scanRepoFull(ctx context.Context, repo string) (repoDetail, repoInfo) {
 	}
 	info.Manifests = len(order)
 
-	keep, any := newestDigest(facts)
-	switch {
-	case len(order) > 1 && any:
-		info.Newest = facts[keep].Created.UTC().Format(time.RFC3339)
-		for i := range d.Manifests {
-			if d.Manifests[i].Digest == keep {
-				d.Manifests[i].Keep = true
-			} else {
-				d.Prunable++
-				d.PrunableBytes += d.Manifests[i].Size
-			}
-		}
-		info.Prunable, info.PrunableBytes = d.Prunable, d.PrunableBytes
-	case len(order) > 1 && !any:
-		// No timestamp anywhere: clean.sh skips the whole repo rather than guess.
-		d.Warning = "no image timestamp — skipped"
-		info.Warning = d.Warning
-	case len(order) == 1:
-		d.Manifests[0].Keep = true
-		if any {
-			info.Newest = facts[keep].Created.UTC().Format(time.RFC3339)
+	// Classify each manifest, then decide keep/prune within each class the same
+	// way clean.sh does. "Newest image" for the row is still the newest overall.
+	var named, unnamed []mf
+	for _, dg := range order {
+		m := mf{digest: dg, created: facts[dg].Created, has: facts[dg].HasTime}
+		if byDigest[dg].Named {
+			named = append(named, m)
+		} else {
+			unnamed = append(unnamed, m)
 		}
 	}
-	// Kept manifest first, then newest-created first (unknowns last).
+	keepNamed, skipNamed := selectKeep(named, pol.KeepNamed)
+	keepUnnamed, skipUnnamed := selectKeep(unnamed, pol.KeepUnnamed)
+	if newest, any := newestDigest(facts); any {
+		info.Newest = facts[newest].Created.UTC().Format(time.RFC3339)
+	}
+	for i := range d.Manifests {
+		if keepNamed[d.Manifests[i].Digest] || keepUnnamed[d.Manifests[i].Digest] {
+			d.Manifests[i].Keep = true
+		} else {
+			d.Prunable++
+			d.PrunableBytes += d.Manifests[i].Size
+		}
+	}
+	info.Prunable, info.PrunableBytes = d.Prunable, d.PrunableBytes
+	// A class kept intact only because it had no timestamps is surfaced the same
+	// way clean.sh warns — the manifests are kept, not silently ignored.
+	switch {
+	case skipNamed && skipUnnamed:
+		d.Warning = "no image timestamps — kept, not pruned"
+	case skipNamed:
+		d.Warning = "named manifests have no timestamp — kept"
+	case skipUnnamed:
+		d.Warning = "unnamed manifests have no timestamp — kept"
+	}
+	info.Warning = d.Warning
+	// Kept manifests first, then newest-created first (unknowns last).
 	sort.SliceStable(d.Manifests, func(i, j int) bool {
 		if d.Manifests[i].Keep != d.Manifests[j].Keep {
 			return d.Manifests[i].Keep
@@ -573,6 +793,10 @@ func runScanPass() bool {
 	defer cancel()
 	start := time.Now()
 
+	// Pick up any policy edits made since the last pass so the preview matches
+	// what a run started now would actually prune.
+	refreshPolicy()
+
 	repos, err := catalogWithRetry(ctx, 3)
 	if err != nil {
 		storeMu.Lock()
@@ -672,9 +896,15 @@ func buildK8sClient() *http.Client {
 
 func inCluster() bool { return k8sAPIHost != "" && k8sHTTP != nil }
 
-// k8sDo issues an authenticated request to the API server. The token is read
-// per call so rotated (bound) ServiceAccount tokens are always current.
+// k8sDo issues an authenticated request with a plain JSON body. The token is
+// read per call so rotated (bound) ServiceAccount tokens are always current.
 func k8sDo(method, path string, body []byte) ([]byte, int, error) {
+	return k8sDoCT(method, path, body, "application/json")
+}
+
+// k8sDoCT is k8sDo with an explicit request Content-Type, so a PATCH can send
+// application/merge-patch+json instead of plain JSON.
+func k8sDoCT(method, path string, body []byte, contentType string) ([]byte, int, error) {
 	if !inCluster() {
 		return nil, 0, fmt.Errorf("not running in cluster")
 	}
@@ -693,7 +923,7 @@ func k8sDo(method, path string, body []byte) ([]byte, int, error) {
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := k8sHTTP.Do(req)
 	if err != nil {
@@ -1060,11 +1290,13 @@ func createManualJob(dryRun bool) (string, error) {
 // ---- HTTP handlers ------------------------------------------------------
 
 type state struct {
-	RegistryURL string       `json:"registryURL"`
-	Namespace   string       `json:"namespace"`
-	Inventory   inventory    `json:"inventory"`
-	LastRun     lastRun      `json:"lastRun"`
-	CronJob     cronjobState `json:"cronjob"`
+	RegistryURL    string       `json:"registryURL"`
+	Namespace      string       `json:"namespace"`
+	Inventory      inventory    `json:"inventory"`
+	LastRun        lastRun      `json:"lastRun"`
+	CronJob        cronjobState `json:"cronjob"`
+	Policy         policy       `json:"policy"`
+	PolicyEditable bool         `json:"policyEditable"` // false = viewer can't persist edits
 }
 
 func handleState(w http.ResponseWriter, r *http.Request) {
@@ -1074,6 +1306,8 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 	s.RegistryURL = registryURL
 	s.Namespace = namespace
 	s.Inventory = snapshotInventory()
+	s.Policy = getPolicy()
+	s.PolicyEditable = inCluster() && policyConfigMap != ""
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); s.LastRun = lastRunState() }()
@@ -1081,6 +1315,65 @@ func handleState(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	writeJSON(w, s)
+}
+
+// handleConfig serves and updates the retention policy. GET returns the current
+// policy; PUT validates the body, writes it to the ConfigMap, and kicks a
+// rescan so the inventory reflects the new rules immediately.
+func handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, getPolicy())
+	case http.MethodPut:
+		var in struct {
+			KeepNamed     *int    `json:"keepNamed"`
+			KeepUnnamed   *int    `json:"keepUnnamed"`
+			NamedPatterns *string `json:"namedPatterns"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
+			http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Start from the current policy so a partial update leaves the rest alone.
+		p := getPolicy()
+		if in.KeepNamed != nil {
+			p.KeepNamed = *in.KeepNamed
+		}
+		if in.KeepUnnamed != nil {
+			p.KeepUnnamed = *in.KeepUnnamed
+		}
+		if in.NamedPatterns != nil {
+			p.NamedPatterns = strings.TrimSpace(*in.NamedPatterns)
+		}
+		if p.KeepNamed < 0 || p.KeepUnnamed < 0 {
+			http.Error(w, "keep counts must be zero or greater", http.StatusBadRequest)
+			return
+		}
+		if len(p.NamedPatterns) > 1024 {
+			http.Error(w, "named patterns too long (max 1024 chars)", http.StatusBadRequest)
+			return
+		}
+		// Reject a malformed glob now, with a clear message, rather than have it
+		// silently never match at prune time.
+		for _, pat := range namedPatternList(p.NamedPatterns) {
+			if _, err := path.Match(pat, ""); err != nil {
+				http.Error(w, "invalid pattern "+strconv.Quote(pat)+": "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		if err := savePolicy(p); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		setPolicy(p)
+		select { // reflect the change in the inventory without waiting for the interval
+		case rescan <- struct{}{}:
+		default:
+		}
+		writeJSON(w, p)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func handleRepo(w http.ResponseWriter, r *http.Request) {
@@ -1171,8 +1464,13 @@ func main() {
 	http.HandleFunc("/api/state", handleState)
 	http.HandleFunc("/api/repo", handleRepo)
 	http.HandleFunc("/api/rescan", handleRescan)
+	http.HandleFunc("/api/config", handleConfig)
 	http.HandleFunc("/run", handleRun)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+
+	// Load the stored policy up front so the first /api/config and the first
+	// scan pass already reflect what is persisted, not just the env defaults.
+	refreshPolicy()
 
 	go scannerLoop()
 

@@ -50,6 +50,14 @@ spec:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
               command: ["/bin/sh", "/scripts/clean.sh"]
+              # Retention policy (KEEP_NAMED / KEEP_UNNAMED / NAMED_TAG_PATTERNS)
+              # comes from the policy ConfigMap the viewer edits at runtime, so a
+              # scheduled run always uses the latest saved policy. `env` below
+              # still wins over these for any overlapping key (none today, and
+              # the viewer's dry-run override rewrites `env`, not `envFrom`).
+              envFrom:
+                - configMapRef:
+                    name: {{ include "registry-cleaner.fullname" . }}-policy
               env:
                 - name: REGISTRY_URL
                   value: {{ .Values.registry.url | quote }}

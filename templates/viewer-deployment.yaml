@@ -49,6 +49,16 @@ spec:
               value: {{ .Release.Namespace | quote }}
             - name: CRONJOB_NAME
               value: {{ include "registry-cleaner.fullname" . | quote }}
+            - name: POLICY_CONFIGMAP
+              value: {{ include "registry-cleaner.fullname" . }}-policy
+            # Seed defaults used only until the policy ConfigMap is read (and as
+            # the fallback for any key it omits).
+            - name: KEEP_NAMED
+              value: {{ .Values.retention.keepNamed | quote }}
+            - name: KEEP_UNNAMED
+              value: {{ .Values.retention.keepUnnamed | quote }}
+            - name: NAMED_TAG_PATTERNS
+              value: {{ .Values.retention.namedTagPatterns | quote }}
             - name: SCAN_INTERVAL_SECONDS
               value: {{ .Values.viewer.scanIntervalSeconds | quote }}
             - name: SCAN_TIMEOUT_SECONDS

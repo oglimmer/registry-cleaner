@@ -90,6 +90,19 @@
   /* The live run deletes images for real — it should not look like the others. */
   button.danger { background: var(--bad); color: #fff; }
 
+  /* Retention policy form */
+  .policy-body { display: flex; flex-wrap: wrap; gap: 1rem 1.25rem; align-items: flex-end; padding: 1rem 1.1rem; }
+  .field { display: flex; flex-direction: column; gap: .3rem; min-width: 8.5rem; }
+  .field.grow { flex: 1 1 16rem; }
+  .field > label { font-size: .72rem; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+  .field input { font: inherit; font-size: .9rem; padding: .5rem .6rem; border-radius: 9px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); width: 100%; }
+  .field input:focus { outline: none; border-color: var(--accent); }
+  .field input[type=number] { max-width: 7rem; }
+  .field input:disabled { opacity: .6; cursor: not-allowed; }
+  .field .hint { font-size: .72rem; color: var(--faint); max-width: 34ch; }
+  .field .hint code { font-family: var(--mono); background: var(--panel-2); padding: 0 .25rem; border-radius: 4px; }
+  .policy-actions { display: flex; align-items: center; gap: .6rem; }
+
   /* Stat tiles */
   .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: .9rem; margin-bottom: 1.25rem; }
   @media (max-width: 720px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
@@ -164,6 +177,7 @@
   .badge { font-size: .64rem; font-weight: 800; letter-spacing: .04em; padding: .12rem .45rem; border-radius: 5px; text-transform: uppercase; white-space: nowrap; }
   .badge.keep { color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, transparent); }
   .badge.prune { color: var(--prune); background: color-mix(in srgb, var(--prune) 16%, transparent); }
+  .badge.named { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
   .march { font-size: .62rem; color: var(--faint); border: 1px solid var(--line); padding: 0 .3rem; border-radius: 4px; margin-left: .4rem; }
   .detail-loading, .detail-err { font-size: .82rem; color: var(--muted); padding: .3rem 0; }
   .detail-err { color: var(--bad); }
@@ -248,6 +262,33 @@
     <div class="tile"><div class="k">Last run</div><div class="v" id="t-last" style="font-size:1.1rem;padding-top:.35rem"><span class="skel">—</span></div><div class="foot" id="t-last-foot"></div></div>
   </section>
 
+  <div class="panel" id="policy-panel">
+    <div class="head">
+      <h2>Retention policy</h2>
+      <span class="meta" id="policy-meta"></span>
+    </div>
+    <div class="policy-body">
+      <div class="field">
+        <label for="p-keep-unnamed">Keep newest unnamed</label>
+        <input id="p-keep-unnamed" type="number" min="0" step="1" inputmode="numeric">
+        <span class="hint">Ephemeral tags (SHA / build / date) and anything not matching a pattern.</span>
+      </div>
+      <div class="field">
+        <label for="p-keep-named">Keep newest named</label>
+        <input id="p-keep-named" type="number" min="0" step="1" inputmode="numeric">
+        <span class="hint">Manifests carrying a tag that matches a pattern.</span>
+      </div>
+      <div class="field grow">
+        <label for="p-patterns">Named tag patterns</label>
+        <input id="p-patterns" type="text" placeholder="latest, stable, v*, release-*" autocomplete="off" spellcheck="false">
+        <span class="hint">Comma-separated globs (<code>*</code>, <code>?</code>). Empty ⇒ every manifest is unnamed, so only the newest is kept.</span>
+      </div>
+      <div class="policy-actions">
+        <button id="policy-save">Save policy</button>
+      </div>
+    </div>
+  </div>
+
   <div class="panel">
     <div class="head">
       <h2>Registry inventory</h2>
@@ -297,6 +338,11 @@ const detailCache = new Map();    // repo name -> last /api/repo payload
 let lastPrunable = 0;
 let runActive = false;
 const RUN_BUTTONS = ["dryrun", "run"];
+
+// Current retention policy, kept so the drill-down summary and the live-run
+// confirmation can describe exactly what will be kept.
+let curPol = { keepNamed: 10, keepUnnamed: 1, namedPatterns: "" };
+let policyEditable = false;
 
 // The Ingress OIDC middleware answers an expired session with a 302 to the
 // identity provider. With the default redirect mode fetch() follows that
@@ -410,6 +456,31 @@ function renderTiles(s) {
   lastPrunable = inv.error ? 0 : (inv.prunable || 0);
   runActive = lr.found && lr.status === "running";
   syncRunButtons();
+}
+
+function renderPolicy(s) {
+  const p = s.policy || {};
+  curPol = { keepNamed: p.keepNamed ?? 10, keepUnnamed: p.keepUnnamed ?? 1, namedPatterns: p.namedPatterns ?? "" };
+  policyEditable = !!s.policyEditable;
+  // Don't clobber a field the user is mid-edit on when a background refresh lands.
+  const active = document.activeElement;
+  const set = (id, v) => { const el = $(id); if (el && el !== active) el.value = v; };
+  set("p-keep-unnamed", curPol.keepUnnamed);
+  set("p-keep-named", curPol.keepNamed);
+  set("p-patterns", curPol.namedPatterns);
+  const save = $("policy-save");
+  save.disabled = !policyEditable;
+  for (const id of ["p-keep-unnamed", "p-keep-named", "p-patterns"]) $(id).disabled = !policyEditable;
+  save.title = policyEditable ? "" : "Policy storage needs the viewer running in-cluster";
+  $("policy-meta").textContent = policyEditable ? "" : "read-only — viewer not running in cluster";
+}
+
+// A short human description of what the policy keeps, e.g.
+// "newest 1 unnamed + 10 named". Used in the drill-down and the run warning.
+function policySummary() {
+  const bits = [`${fmt(curPol.keepUnnamed)} unnamed`];
+  if ((curPol.namedPatterns || "").trim()) bits.push(`${fmt(curPol.keepNamed)} named`);
+  return "newest " + bits.join(" + ");
 }
 
 // Both triggers are held down while any run is in flight — the server refuses
@@ -544,12 +615,13 @@ function renderDetail(d) {
   if (!ms.length) return `<div class="detail-loading">No manifests.</div>`;
   const head = d.warning
     ? `<span class="rk">${ms.length} manifests</span><span class="chip">${esc(d.warning)}</span>`
-    : `<span class="rk">${ms.length} manifests</span><span>keeping the newest · <span class="reclaim">−${fmt(d.prunable)} · ~${humanSize(d.prunableBytes)}</span> reclaimable (est.)</span>`;
+    : `<span class="rk">${ms.length} manifests</span><span>keeping ${esc(policySummary())} · <span class="reclaim">−${fmt(d.prunable)} · ~${humanSize(d.prunableBytes)}</span> reclaimable (est.)</span>`;
   const rows = ms.map(m => {
     const badge = m.keep ? `<span class="badge keep">keep</span>` : `<span class="badge prune">prune</span>`;
     const dg = esc(m.digest.replace(/^sha256:/, "").slice(0, 12));
     const march = m.multiArch ? `<span class="march" title="multi-arch index">multi-arch</span>` : "";
-    const tags = (m.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
+    const cls = m.named ? `<span class="badge named" title="matches a named tag pattern">named</span>` : "";
+    const tags = cls + (m.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
     const created = m.created
       ? `<span title="${esc(m.created)}">${relTime(m.created)}</span>`
       : `<span class="faint">no timestamp</span>`;
@@ -602,6 +674,7 @@ async function load() {
     const res = await apiFetch("/api/state", { headers: { "Accept": "application/json" } });
     const s = await res.json();
     renderTiles(s);
+    renderPolicy(s);
     renderTable(s.inventory || {});
     renderLog(s.lastRun || {});
     $("banner").classList.remove("show");
@@ -632,10 +705,10 @@ function schedule() {
 
 function liveRunWarning() {
   const n = lastPrunable;
-  const what = n > 0 ? `${fmt(n)} manifest${n === 1 ? "" : "s"}` : "every all-but-newest manifest";
+  const what = n > 0 ? `${fmt(n)} manifest${n === 1 ? "" : "s"}` : "all manifests beyond the retention policy";
   return `Delete ${what} and run garbage-collect?\n\n`
        + `This permanently removes image manifests and their blobs from the registry. `
-       + `Only the newest manifest in each repository is kept.\n\nThis cannot be undone.`;
+       + `Each repository keeps ${policySummary()} manifest(s).\n\nThis cannot be undone.`;
 }
 
 async function startRun(dryRun) {
@@ -665,6 +738,35 @@ async function startRun(dryRun) {
 for (const id of RUN_BUTTONS) $(id).dataset.title = $(id).title;
 $("dryrun").addEventListener("click", () => startRun(true));
 $("run").addEventListener("click", () => startRun(false));
+
+$("policy-save").addEventListener("click", async () => {
+  const keepUnnamed = parseInt($("p-keep-unnamed").value, 10);
+  const keepNamed = parseInt($("p-keep-named").value, 10);
+  if (!Number.isInteger(keepUnnamed) || keepUnnamed < 0 || !Number.isInteger(keepNamed) || keepNamed < 0) {
+    toast("Keep counts must be whole numbers of zero or greater.");
+    return;
+  }
+  const body = { keepUnnamed, keepNamed, namedPatterns: $("p-patterns").value };
+  const btn = $("policy-save");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    await apiFetch("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    toast("Policy saved — rescanning to update the preview.");
+    setTimeout(load, 800);
+  } catch (e) {
+    if (e instanceof AuthExpired) sessionExpired();
+    else toast("Failed to save policy: " + (e.message || e));
+  } finally {
+    btn.textContent = orig;
+    btn.disabled = !policyEditable;
+  }
+});
 
 $("rescan").addEventListener("click", async () => {
   const btn = $("rescan");

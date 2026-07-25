@@ -54,6 +54,29 @@ gc:
   # -- Pass `-m/--delete-untagged` so now-orphaned manifests are collected too.
   deleteUntagged: true
 
+# ── Retention policy ───────────────────────────────────────────────────────────
+# How many manifests each repository keeps. A manifest is "named" if any of its
+# tags matches `namedTagPatterns`; otherwise it is "unnamed". The two keep counts
+# apply to the two classes independently.
+#
+# These values only SEED the policy ConfigMap on first install. Thereafter the
+# viewer UI owns it: edits made there are stored in the ConfigMap and preserved
+# across `helm upgrade` (the chart looks up existing values before templating).
+# Change a value here only to set the initial default or to force a reset by
+# deleting the ConfigMap first.
+#
+# Defaults reproduce the original behaviour: with no patterns every manifest is
+# unnamed, so keepUnnamed=1 keeps only the single newest manifest per repo.
+retention:
+  # -- Keep the newest N unnamed (ephemeral) manifests per repository.
+  keepUnnamed: 1
+  # -- Keep the newest N named (release) manifests per repository. Inert while
+  #    namedTagPatterns is empty.
+  keepNamed: 10
+  # -- Comma-separated shell globs marking a tag as "named", e.g.
+  #    "latest, stable, v*, release-*". Empty means every manifest is unnamed.
+  namedTagPatterns: ""
+
 # ── Web UI ───────────────────────────────────────────────────────────────────
 # An always-on viewer showing a live registry inventory (repos, manifest counts,
 # and how many manifests the next run would prune) + the last run's status/log,

@@ -2,9 +2,9 @@
 
 A Helm chart that deploys a Kubernetes **CronJob** to keep a
 [distribution/registry](https://github.com/distribution/distribution) (Docker
-Registry v2) lean: for every repository it **keeps only the newest manifest and
-deletes the rest**, then reclaims disk by running `registry garbage-collect`
-inside the registry pod.
+Registry v2) lean: for every repository it **keeps the newest few manifests per
+a configurable retention policy and deletes the rest**, then reclaims disk by
+running `registry garbage-collect` inside the registry pod.
 
 ## How it works
 
@@ -13,18 +13,49 @@ and this chart automates both:
 
 1. **Prune (HTTP API).** The job enumerates repos via `GET /v2/_catalog`, lists
    each repo's tags, resolves every tag to its manifest digest, and reads the
-   image config's `created` timestamp. It keeps the manifest with the newest
-   `created` time and issues `DELETE /v2/<repo>/manifests/<digest>` for all the
-   others. This unlinks tags and removes manifests, but does **not** free disk.
+   image config's `created` timestamp. It then classifies each manifest and keeps
+   the newest few per the [retention policy](#retention-policy), issuing
+   `DELETE /v2/<repo>/manifests/<digest>` for the rest. This unlinks tags and
+   removes manifests, but does **not** free disk.
 2. **Garbage-collect (kubectl exec).** The job then execs
    `registry garbage-collect -m <config>` in the running registry pod, which does
    a mark-and-sweep and actually deletes the now-unreferenced blobs.
 
 ```
-CronJob ──► GET /v2/_catalog ──► per repo: pick newest manifest by created ts
-        └─► DELETE the older manifests (registry API)
+CronJob ──► GET /v2/_catalog ──► per repo: classify + keep newest N per policy
+        └─► DELETE the surplus manifests (registry API)
         └─► kubectl exec registry-pod -- registry garbage-collect -m config.yml
 ```
+
+## Retention policy
+
+Retention is driven by three settings, seeded from `values.yaml` under
+`retention:` and **editable at runtime from the viewer UI** (see below). Each
+manifest falls into one of two classes, and each class keeps its newest few
+independently:
+
+- **Named** — the manifest carries at least one tag matching `namedTagPatterns`
+  (a comma-separated list of shell globs, e.g. `latest, stable, v*, release-*`).
+  Keeps the newest `keepNamed` (default `10`).
+- **Unnamed** — everything else: ephemeral SHA/build/date tags. Keeps the newest
+  `keepUnnamed` (default `1`).
+
+Deletion is by digest, so removing a manifest drops *all* the tags pointing at
+it. Ordering within a class is by the image's `created` timestamp; if a class has
+more manifests than its keep count but none has a usable timestamp, the whole
+class is kept (never guessed at) and a warning is logged.
+
+**The default reproduces the original behaviour exactly:** with `namedTagPatterns`
+empty, every manifest is unnamed, so `keepUnnamed: 1` keeps only the single
+newest manifest per repository.
+
+### Where the policy lives
+
+The policy is stored in a ConfigMap (`<release>-policy`), which the cleaner Job
+reads via `envFrom` and the viewer reads/writes via the Kubernetes API. The
+viewer owns it at runtime: edits made in the UI are persisted there and
+**preserved across `helm upgrade`** (the chart looks up existing values before
+templating). To force a reset to `values.yaml`, delete the ConfigMap and upgrade.
 
 ### Requirements on the registry
 
@@ -71,11 +102,17 @@ instead of trawling job logs — served at **https://registry-cleaner.oglimmer.c
   cleanup** deletes for real and is behind a confirmation. Runs are labelled
   `registry-cleaner.oglimmer.com/dry-run`, and the server refuses a second run while one is still
   active — a live prune racing another run's GC can sweep blobs the first still needs.
+- **Retention policy editor** — the keep counts and named-tag patterns (see
+  [Retention policy](#retention-policy)) are editable inline. Saving writes the policy ConfigMap and
+  kicks a rescan, so the inventory and the drill-down (which marks each manifest **keep**/**prune**
+  and **named**) immediately reflect the new rules. The panel is read-only if the viewer is not
+  running in-cluster.
 
 It is a single static Go binary (embedded page) on a **distroless** image — no kubectl, it talks to
 the Kubernetes API directly with its in-cluster `ServiceAccount` token. That account is scoped to
-read jobs/pods/logs + the CronJob and `create jobs` in the release namespace — it never touches the
-registry pod. Disable the UI entirely with `--set viewer.enabled=false`.
+read jobs/pods/logs + the CronJob, `create jobs`, and `get`/`update` the policy ConfigMap (only that
+one) in the release namespace — it never touches the registry pod. Disable the UI entirely with
+`--set viewer.enabled=false`.
 
 ### How the scan works
 
@@ -195,11 +232,12 @@ CI pattern — each build produces a newer image and pushes it — this matches
 - If you re-push an **older** image later, it will be treated as older and pruned.
 - Manifest lists / OCI indexes (multi-arch) have no config; the cleaner descends
   into the first sub-manifest to read its `created`.
-- If **no** manifest in a repo yields a timestamp, that repo is **skipped** (a
-  warning is logged) rather than risk deleting the wrong one.
+- If **no** manifest in a retention class yields a timestamp, that class is
+  **kept** (a warning is logged) rather than risk deleting the wrong one.
 
-If you'd rather key off a fixed moving tag (e.g. always keep `latest`), that's a
-small change to [`scripts/clean.sh`](scripts/clean.sh) — open an issue/ask.
+To always keep a fixed moving tag (e.g. `latest`) or your release tags, add them
+to `namedTagPatterns` in the [retention policy](#retention-policy) — named
+manifests are kept independently of the ephemeral churn.
 
 ## Repo layout
 
@@ -208,6 +246,7 @@ All the logic is one shell script; the chart is just packaging.
 ```
 scripts/clean.sh              <- the cleaner program (edit + shellcheck HERE)
 templates/configmap.yaml      <- inlines scripts/clean.sh via {{ .Files.Get }}
+templates/policy-configmap.yaml <- retention policy (viewer-editable; upgrade-safe)
 templates/cronjob.yaml        <- runs /bin/sh /scripts/clean.sh on a schedule
 templates/rbac.yaml           <- SA + Role/RoleBinding for the GC exec
 templates/viewer-*.yaml       <- web UI: Deployment, Service, Ingress, RBAC

@@ -1,0 +1,39 @@
+{{- /*
+Runtime-editable retention policy. The viewer edits this ConfigMap in place via
+the Kubernetes API, and the cleaner Job consumes it via envFrom — so whatever
+the UI saves is exactly what the next run (scheduled or manual) enforces.
+
+Because the UI owns this at runtime, a `helm upgrade` must NOT clobber live
+edits: we look the ConfigMap up and prefer its existing values, falling back to
+values.yaml only for keys that are not set yet (a fresh install, or a newly
+added key). resource-policy:keep leaves it in place on uninstall so the policy
+survives a reinstall too.
+*/ -}}
+{{- $name := printf "%s-policy" (include "registry-cleaner.fullname" .) -}}
+{{- $existing := lookup "v1" "ConfigMap" .Release.Namespace $name -}}
+{{- $data := dict -}}
+{{- if and $existing $existing.data -}}{{- $data = $existing.data -}}{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "registry-cleaner.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/resource-policy": keep
+data:
+  {{- if hasKey $data "KEEP_NAMED" }}
+  KEEP_NAMED: {{ get $data "KEEP_NAMED" | quote }}
+  {{- else }}
+  KEEP_NAMED: {{ .Values.retention.keepNamed | toString | quote }}
+  {{- end }}
+  {{- if hasKey $data "KEEP_UNNAMED" }}
+  KEEP_UNNAMED: {{ get $data "KEEP_UNNAMED" | quote }}
+  {{- else }}
+  KEEP_UNNAMED: {{ .Values.retention.keepUnnamed | toString | quote }}
+  {{- end }}
+  {{- if hasKey $data "NAMED_TAG_PATTERNS" }}
+  NAMED_TAG_PATTERNS: {{ get $data "NAMED_TAG_PATTERNS" | quote }}
+  {{- else }}
+  NAMED_TAG_PATTERNS: {{ .Values.retention.namedTagPatterns | quote }}
+  {{- end }}

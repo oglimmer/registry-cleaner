@@ -3,8 +3,10 @@ registry-cleaner installed as CronJob "{{ include "registry-cleaner.fullname" . 
   Schedule : {{ .Values.schedule }}
   Registry : {{ .Values.registry.url }}
   GC       : {{ .Values.gc.enabled }} (exec into ns/{{ .Values.registry.namespace }}, selector {{ .Values.registry.selector }})
+  Keeps    : newest {{ .Values.retention.keepUnnamed }} unnamed{{ if .Values.retention.namedTagPatterns }} + {{ .Values.retention.keepNamed }} named (patterns: {{ .Values.retention.namedTagPatterns }}){{ end }} per repo
+             (initial default; edit live in the viewer UI)
 
-🔴 The scheduled run is LIVE — it WILL delete all-but-newest manifests and reclaim disk.
+🔴 The scheduled run is LIVE — it WILL delete surplus manifests beyond the retention policy and reclaim disk.
    There is no chart-wide dry-run flag. To preview instead, use the viewer's
    "Dry run" button{{ if not .Values.viewer.enabled }} (viewer.enabled=false, so it is not deployed){{ end }}, or trigger one by hand:
 

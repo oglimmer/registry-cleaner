@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // chartJobTemplate mirrors what the chart renders for the CronJob's
@@ -137,6 +138,141 @@ func TestWithDryRunCoversEverySidecar(t *testing.T) {
 	for i := range 2 {
 		if env := envOf(t, got, i); env["DRY_RUN"] != "true" {
 			t.Errorf("container %d: DRY_RUN = %v, want %q", i, env["DRY_RUN"], "true")
+		}
+	}
+}
+
+func TestTagIsNamed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		patterns string
+		tag      string
+		want     bool
+	}{
+		{"empty patterns match nothing", "", "latest", false},
+		{"exact match", "latest, stable", "latest", true},
+		{"exact non-match", "latest, stable", "v1.2.3", false},
+		{"glob star", "v*", "v1.2.3", true},
+		{"glob star no match", "v*", "1.2.3", false},
+		{"prefix glob", "release-*", "release-2024", true},
+		{"whitespace around patterns is trimmed", "  latest ,  v* ", "v9", true},
+		{"single char glob", "build-?", "build-7", true},
+		{"single char glob too long", "build-?", "build-77", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tagIsNamed(tc.tag, tc.patterns); got != tc.want {
+				t.Errorf("tagIsNamed(%q, %q) = %v, want %v", tc.tag, tc.patterns, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestManifestIsNamedAnyTag(t *testing.T) {
+	// A manifest is named if ANY of its tags matches — one release tag protects
+	// the manifest even when it also carries ephemeral tags.
+	if !manifestIsNamed([]string{"abc123", "latest"}, "latest") {
+		t.Error("manifest with a matching tag should be named")
+	}
+	if manifestIsNamed([]string{"abc123", "def456"}, "latest, v*") {
+		t.Error("manifest with only ephemeral tags should be unnamed")
+	}
+	if manifestIsNamed(nil, "latest") {
+		t.Error("untagged manifest should be unnamed")
+	}
+}
+
+func mkMf(digest string, ageDays int, has bool) mf {
+	// Older manifests get an earlier time; base is fixed so tests are stable.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m := mf{digest: digest, has: has}
+	if has {
+		m.created = base.Add(-time.Duration(ageDays) * 24 * time.Hour)
+	}
+	return m
+}
+
+func keptDigests(kept map[string]bool) []string {
+	var out []string
+	for d := range kept {
+		out = append(out, d)
+	}
+	return out
+}
+
+func TestSelectKeep(t *testing.T) {
+	// newest→oldest: a(0d) b(1d) c(2d)
+	a, b, c := mkMf("a", 0, true), mkMf("b", 1, true), mkMf("c", 2, true)
+
+	t.Run("legacy keep-one keeps newest", func(t *testing.T) {
+		kept, skipped := selectKeep([]mf{c, a, b}, 1)
+		if skipped || len(kept) != 1 || !kept["a"] {
+			t.Fatalf("kept=%v skipped=%v, want only a", keptDigests(kept), skipped)
+		}
+	})
+
+	t.Run("keep N keeps the N newest", func(t *testing.T) {
+		kept, _ := selectKeep([]mf{c, a, b}, 2)
+		if len(kept) != 2 || !kept["a"] || !kept["b"] {
+			t.Fatalf("kept=%v, want a and b", keptDigests(kept))
+		}
+	})
+
+	t.Run("keep >= count keeps all", func(t *testing.T) {
+		kept, skipped := selectKeep([]mf{a, b}, 5)
+		if skipped || len(kept) != 2 {
+			t.Fatalf("kept=%v skipped=%v, want all kept", keptDigests(kept), skipped)
+		}
+	})
+
+	t.Run("keep zero prunes everything", func(t *testing.T) {
+		kept, skipped := selectKeep([]mf{a, b}, 0)
+		if skipped || len(kept) != 0 {
+			t.Fatalf("kept=%v skipped=%v, want none kept", keptDigests(kept), skipped)
+		}
+	})
+
+	t.Run("no timestamps and keep>0 keeps all and flags skipped", func(t *testing.T) {
+		x, y := mkMf("x", 0, false), mkMf("y", 0, false)
+		kept, skipped := selectKeep([]mf{x, y}, 1)
+		if !skipped || len(kept) != 2 {
+			t.Fatalf("kept=%v skipped=%v, want all kept and skipped=true", keptDigests(kept), skipped)
+		}
+	})
+
+	t.Run("no timestamps but keep zero still prunes all", func(t *testing.T) {
+		x, y := mkMf("x", 0, false), mkMf("y", 0, false)
+		kept, skipped := selectKeep([]mf{x, y}, 0)
+		if skipped || len(kept) != 0 {
+			t.Fatalf("kept=%v skipped=%v, want none kept", keptDigests(kept), skipped)
+		}
+	})
+
+	t.Run("timestamped manifests are preferred over untimestamped", func(t *testing.T) {
+		// Two have times, one does not; keeping 2 should keep the timestamped ones.
+		none := mkMf("none", 0, false)
+		kept, skipped := selectKeep([]mf{none, a, b}, 2)
+		if skipped || !kept["a"] || !kept["b"] || kept["none"] {
+			t.Fatalf("kept=%v skipped=%v, want a and b (timestamped)", keptDigests(kept), skipped)
+		}
+	})
+}
+
+func TestParseKeep(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		def  int
+		want int
+	}{
+		{"0", 5, 0},   // zero is valid (prune the whole class)
+		{"3", 5, 3},   //
+		{" 7 ", 5, 7}, // trimmed
+		{"-1", 5, 5},  // negative falls back
+		{"", 5, 5},    // empty falls back
+		{"abc", 5, 5}, // non-numeric falls back
+		{"1.5", 5, 5}, // non-integer falls back
+	} {
+		if got := parseKeep(tc.in, tc.def); got != tc.want {
+			t.Errorf("parseKeep(%q, %d) = %d, want %d", tc.in, tc.def, got, tc.want)
 		}
 	}
 }

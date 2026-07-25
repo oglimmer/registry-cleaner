@@ -32,6 +32,12 @@ rules:
   - apiGroups: ["batch"]
     resources: ["cronjobs"]
     verbs: ["get"]
+  # Read and update the retention-policy ConfigMap (only that one) so the UI can
+  # persist policy changes. patch is what the merge-patch write uses.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "update", "patch"]
+    resourceNames: ["{{ include "registry-cleaner.fullname" . }}-policy"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

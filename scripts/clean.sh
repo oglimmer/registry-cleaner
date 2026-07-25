@@ -1,8 +1,17 @@
 #!/usr/bin/env sh
-# Prune all-but-newest manifests from every repository in a registry, then
-# (optionally) run garbage-collect in the registry pod to reclaim disk.
+# Prune old manifests from every repository in a registry per a retention
+# policy, then (optionally) run garbage-collect in the registry pod to reclaim
+# disk.
 #
-# Config comes entirely from environment variables (see the CronJob spec).
+# Retention keeps the newest N manifests in each of two classes, decided by tag:
+# a manifest is "named" if any of its tags matches NAMED_TAG_PATTERNS (a
+# comma-separated glob list, e.g. "latest, stable, v*, release-*"), otherwise it
+# is "unnamed". KEEP_NAMED / KEEP_UNNAMED set each class's keep count. With an
+# empty pattern list every manifest is unnamed, so the default (KEEP_UNNAMED=1)
+# reproduces the original "keep only the newest" behaviour.
+#
+# Config comes entirely from environment variables (see the CronJob spec); the
+# retention knobs are sourced from a ConfigMap the viewer edits at runtime.
 #
 # shellcheck disable=SC2086  # $CURL_OPTS/$AUTH_OPTS are split into args on purpose
 set -eu
@@ -18,6 +27,56 @@ GC_DELETE_UNTAGGED="${GC_DELETE_UNTAGGED:-true}"
 REGISTRY_NAMESPACE="${REGISTRY_NAMESPACE:-}"
 REGISTRY_SELECTOR="${REGISTRY_SELECTOR:-}"
 REGISTRY_CONFIG="${REGISTRY_CONFIG:-/etc/distribution/config.yml}"
+
+# Retention policy. Defaults reproduce the historical keep-only-newest behaviour
+# (no named patterns => everything is unnamed => keep the single newest).
+KEEP_NAMED="${KEEP_NAMED:-10}"
+KEEP_UNNAMED="${KEEP_UNNAMED:-1}"
+NAMED_TAG_PATTERNS="${NAMED_TAG_PATTERNS:-}"
+
+# Guard against a non-numeric value slipping in from the ConfigMap: fall back to
+# the safe default rather than letting arithmetic below fail under `set -e`.
+case "$KEEP_NAMED" in *[!0-9]*|"") KEEP_NAMED=10 ;; esac
+case "$KEEP_UNNAMED" in *[!0-9]*|"") KEEP_UNNAMED=1 ;; esac
+
+# tag_is_named TAG -> 0 (true) if TAG matches any glob in NAMED_TAG_PATTERNS.
+tag_is_named() {
+  [ -n "$NAMED_TAG_PATTERNS" ] || return 1
+  _t="$1"
+  _oldifs="$IFS"; IFS=','
+  for _p in $NAMED_TAG_PATTERNS; do
+    IFS="$_oldifs"
+    # trim surrounding whitespace so "latest, v*" works as written
+    _p="${_p#"${_p%%[![:space:]]*}"}"
+    _p="${_p%"${_p##*[![:space:]]}"}"
+    [ -n "$_p" ] || { IFS=','; continue; }
+    # shellcheck disable=SC2254  # the glob in $_p is matched on purpose
+    case "$_t" in
+      $_p) return 0 ;;
+    esac
+    IFS=','
+  done
+  IFS="$_oldifs"
+  return 1
+}
+
+# class_prune CLASS KEEP IN_TABLE OUT_FILE REPO
+# IN_TABLE lines are "digest<TAB>ts"; appends the "digest<TAB>ts" of every
+# manifest to prune (all but the newest KEEP) to OUT_FILE. If the class has more
+# than KEEP manifests but none carries a usable timestamp, it keeps them all and
+# warns rather than guessing which is newest — matching the original safety net.
+class_prune() {
+  _class="$1"; _keep="$2"; _in="$3"; _out="$4"; _repo="$5"
+  _n="$(wc -l < "$_in" | tr -d ' ')"
+  [ "$_n" -gt "$_keep" ] || return 0
+  if [ "$_keep" -gt 0 ] && ! grep -qv '	0000-00-00T00:00:00Z$' "$_in"; then
+    log "${_repo}: WARNING ${_n} ${_class} manifest(s) but no image timestamp; keeping all to avoid deleting the wrong one"
+    return 0
+  fi
+  # Sort newest-first (RFC3339 sorts lexically; the zero timestamp sorts last),
+  # drop the KEEP newest, and the remainder are pruned.
+  sort -t'	' -k2 -r "$_in" | tail -n +"$((_keep + 1))" >> "$_out"
+}
 
 # ---- curl helpers -------------------------------------------------------
 CURL_OPTS="-sS --fail-with-body"
@@ -64,6 +123,7 @@ created_ts() {
 
 # ---- prune --------------------------------------------------------------
 log "registry-cleaner starting (dry-run=${DRY_RUN}) against ${REGISTRY_URL}"
+log "policy: keep newest ${KEEP_NAMED} named + ${KEEP_UNNAMED} unnamed manifest(s); named patterns: ${NAMED_TAG_PATTERNS:-<none>}"
 
 # Fetch the catalog into a file first. Piping straight into jq would hide a
 # failed request behind jq's exit status and report an unreachable registry as
@@ -106,49 +166,64 @@ for repo in $REPOS; do
     continue
   fi
 
-  # Build a unique "digest<TAB>created_ts" table for this repo.
+  # Build a unique "digest<TAB>created_ts" table for this repo, plus the set of
+  # digests carrying at least one named tag. A manifest is classified named if
+  # ANY of its tags matches a pattern, so the flag is OR-ed across tags.
   TABLE="$(mktemp)"
+  NAMED_SET="$(mktemp)"
   for tag in $TAGS; do
     dgst="$(tag_digest "$repo" "$tag")"
     [ -z "$dgst" ] && continue
-    grep -q "^${dgst}	" "$TABLE" && continue   # already have this manifest
+    if tag_is_named "$tag"; then
+      grep -qxF "$dgst" "$NAMED_SET" || printf '%s\n' "$dgst" >> "$NAMED_SET"
+    fi
+    grep -q "^${dgst}	" "$TABLE" && continue   # ts already recorded for this manifest
     ts="$(created_ts "$repo" "$tag")"
     printf '%s\t%s\n' "$dgst" "$ts" >> "$TABLE"
   done
 
   COUNT="$(wc -l < "$TABLE" | tr -d ' ')"
-  if [ "$COUNT" -le 1 ]; then
-    log "${repo}: ${COUNT} manifest(s), nothing to prune"
-    rm -f "$TABLE"
+  if [ "$COUNT" -eq 0 ]; then
+    log "${repo}: no manifests, nothing to prune"
+    rm -f "$TABLE" "$NAMED_SET"
     continue
   fi
 
-  # Newest = max created_ts. RFC3339 in a fixed format sorts lexically.
-  KEEP_LINE="$(sort -t'	' -k2 "$TABLE" | tail -n1)"
-  KEEP_DGST="$(printf '%s' "$KEEP_LINE" | cut -f1)"
-  KEEP_TS="$(printf '%s' "$KEEP_LINE" | cut -f2)"
-
-  if [ "$KEEP_TS" = "0000-00-00T00:00:00Z" ]; then
-    log "${repo}: WARNING could not determine any push/created timestamp; skipping to avoid deleting the wrong manifest"
-    rm -f "$TABLE"
-    continue
-  fi
-
-  log "${repo}: keeping newest manifest ${KEEP_DGST} (created ${KEEP_TS})"
+  # Split the table into the two retention classes.
+  NAMED_TABLE="$(mktemp)"
+  UNNAMED_TABLE="$(mktemp)"
   while IFS='	' read -r dgst ts; do
-    [ "$dgst" = "$KEEP_DGST" ] && continue
-    if [ "$DRY_RUN" = "true" ]; then
-      log "${repo}: DRY-RUN would delete manifest ${dgst} (created ${ts})"
+    if grep -qxF "$dgst" "$NAMED_SET"; then
+      printf '%s\t%s\n' "$dgst" "$ts" >> "$NAMED_TABLE"
     else
-      if reg_del "/v2/${repo}/manifests/${dgst}" >/dev/null; then
-        log "${repo}: deleted manifest ${dgst} (created ${ts})"
-        DELETED=$((DELETED + 1))
-      else
-        log "${repo}: ERROR failed to delete manifest ${dgst}"
-      fi
+      printf '%s\t%s\n' "$dgst" "$ts" >> "$UNNAMED_TABLE"
     fi
   done < "$TABLE"
-  rm -f "$TABLE"
+  NAMED_COUNT="$(wc -l < "$NAMED_TABLE" | tr -d ' ')"
+  UNNAMED_COUNT="$(wc -l < "$UNNAMED_TABLE" | tr -d ' ')"
+
+  # Decide what to prune in each class independently.
+  PRUNE_FILE="$(mktemp)"
+  class_prune "named"   "$KEEP_NAMED"   "$NAMED_TABLE"   "$PRUNE_FILE" "$repo"
+  class_prune "unnamed" "$KEEP_UNNAMED" "$UNNAMED_TABLE" "$PRUNE_FILE" "$repo"
+
+  PRUNE_COUNT="$(wc -l < "$PRUNE_FILE" | tr -d ' ')"
+  log "${repo}: ${COUNT} manifest(s) (${NAMED_COUNT} named, ${UNNAMED_COUNT} unnamed); keeping newest ${KEEP_NAMED}/${KEEP_UNNAMED}, ${PRUNE_COUNT} prunable"
+  if [ "$PRUNE_COUNT" -gt 0 ]; then
+    while IFS='	' read -r dgst ts; do
+      if [ "$DRY_RUN" = "true" ]; then
+        log "${repo}: DRY-RUN would delete manifest ${dgst} (created ${ts})"
+      else
+        if reg_del "/v2/${repo}/manifests/${dgst}" >/dev/null; then
+          log "${repo}: deleted manifest ${dgst} (created ${ts})"
+          DELETED=$((DELETED + 1))
+        else
+          log "${repo}: ERROR failed to delete manifest ${dgst}"
+        fi
+      fi
+    done < "$PRUNE_FILE"
+  fi
+  rm -f "$TABLE" "$NAMED_SET" "$NAMED_TABLE" "$UNNAMED_TABLE" "$PRUNE_FILE"
 done
 
 log "prune complete; ${DELETED} manifest(s) deleted"
